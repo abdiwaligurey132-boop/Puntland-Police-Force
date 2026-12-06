@@ -1,0 +1,6 @@
+{
+  "name": "Puntland Police Criminal Management System (PPCMS)",
+  "description": "Official Puntland Police Force Criminal Management System — Secure case, criminal records, evidence, station, and administrative control platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
