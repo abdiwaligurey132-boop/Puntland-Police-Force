@@ -7,18 +7,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createServer as createViteServer} from 'vite';
 import {
+  ALL_ACTION_PERMISSIONS,
   ALL_USER_MODULES,
   db,
+  fullActionPermissions,
   getSettingsMap,
   hashPassword,
   initializeDatabase,
+  parseActionPermissions,
   setSetting,
   UPLOAD_BRANDING_DIR,
+  UPLOAD_RECORDS_DIR,
   verifyPassword,
+  type ActionPermission,
   type AppModule,
   type UserRecord,
 } from './server/db.ts';
 import {
+  createNotification,
   createSession,
   detectValidatedImageType,
   getClientIp,
@@ -26,12 +32,13 @@ import {
   recordLoginAttempt,
   requireAuth,
   requireModulePermission,
-  requirePasswordChanged,
   requireSuperAdmin,
   sanitizeText,
   validatePasswordAgainstPolicy,
   type AuthedRequest,
 } from './server/security.ts';
+import {startBackupScheduler} from './server/backup.ts';
+import {registerExtendedRoutes} from './server/routes_extensions.ts';
 
 initializeDatabase();
 
@@ -51,12 +58,17 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 
 const uploadLogoMulter = multer({
   storage: multer.memoryStorage(),
-  limits: {fileSize: 2 * 1024 * 1024}, // 2MB max for logos
+  limits: {fileSize: 2 * 1024 * 1024},
 });
 
 const uploadPhotoMulter = multer({
   storage: multer.memoryStorage(),
-  limits: {fileSize: 5 * 1024 * 1024}, // 5MB max for homepage photos
+  limits: {fileSize: 5 * 1024 * 1024},
+});
+
+const uploadRecordPhotoMulter = multer({
+  storage: multer.memoryStorage(),
+  limits: {fileSize: 5 * 1024 * 1024},
 });
 
 function saveValidatedImageFile(buffer: Buffer, prefix: string): {filePath: string; mimeType: string} {
@@ -84,7 +96,39 @@ function safeRemoveUploadedFile(filePath: string): void {
   }
 }
 
-// Serve uploaded branding media safely
+function saveValidatedRecordPhoto(buffer: Buffer, prefix: string): {filePath: string; mimeType: string} {
+  const detected = detectValidatedImageType(buffer);
+  if (!detected) {
+    throw new Error('INVALID_IMAGE_FORMAT');
+  }
+  const safeName = `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${detected.ext}`;
+  const targetPath = path.resolve(UPLOAD_RECORDS_DIR, safeName);
+  if (!targetPath.startsWith(UPLOAD_RECORDS_DIR + path.sep)) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED');
+  }
+  fs.writeFileSync(targetPath, buffer);
+  return {filePath: `/api/media/records/${safeName}`, mimeType: detected.mime};
+}
+
+function safeRemoveRecordPhoto(filePath: string | null | undefined): void {
+  if (!filePath || !filePath.startsWith('/api/media/records/')) return;
+  const baseName = path.basename(filePath);
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg|webp)$/.test(baseName)) return;
+  const resolved = path.resolve(UPLOAD_RECORDS_DIR, baseName);
+  if (!resolved.startsWith(UPLOAD_RECORDS_DIR + path.sep)) return;
+  if (fs.existsSync(resolved)) {
+    fs.unlinkSync(resolved);
+  }
+}
+
+function resolveRegionForStation(stationName: string): string {
+  const row = db.prepare('SELECT region FROM stations WHERE name = ? LIMIT 1').get(stationName) as
+    | {region: string}
+    | undefined;
+  return row?.region || '';
+}
+
+// Serve uploaded branding media safely (public homepage & login branding)
 app.get('/uploads/branding/:filename', (req: Request, res: Response) => {
   const filename = sanitizeText(req.params.filename, 120);
   if (!/^[a-zA-Z0-9_-]+\.(png|jpg|webp)$/.test(filename)) {
@@ -101,12 +145,31 @@ app.get('/uploads/branding/:filename', (req: Request, res: Response) => {
   res.sendFile(resolved);
 });
 
+// Serve protected criminal, officer, commander & station photographs ONLY to authenticated users
+app.get('/api/media/records/:filename', requireAuth, (req: AuthedRequest, res: Response) => {
+  const filename = sanitizeText(req.params.filename, 120);
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg|webp)$/.test(filename)) {
+    res.status(404).end();
+    return;
+  }
+  const resolved = path.resolve(UPLOAD_RECORDS_DIR, filename);
+  if (!resolved.startsWith(UPLOAD_RECORDS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.sendFile(resolved);
+});
+
 // ============================================================================
 // PUBLIC BRANDING ENDPOINT (non-confidential settings & imagery only)
 // ============================================================================
 app.get('/api/public/branding', (_req: Request, res: Response) => {
   const settings = getSettingsMap();
-  const logos = db.prepare('SELECT id, name, file_path, mime_type, is_builtin, created_at FROM logos ORDER BY created_at ASC').all() as Array<{
+  const logos = db
+    .prepare('SELECT id, name, file_path, mime_type, is_builtin, created_at FROM logos ORDER BY created_at ASC')
+    .all() as Array<{
     id: string;
     name: string;
     file_path: string;
@@ -149,6 +212,8 @@ app.get('/api/public/branding', (_req: Request, res: Response) => {
     contactEmail: settings.contact_email || 'info@police.pl.so',
     contactAddress: settings.contact_address || 'Taliska Guud ee Booliska, Garoowe, Puntland',
     defaultLanguage: settings.default_language === 'en' ? 'en' : 'so',
+    primaryColor: settings.primary_color || '#0b1f3a',
+    accentColor: settings.accent_color || '#c59b27',
     activeLogo,
     mainImage,
     slideshowEnabled: settings.slideshow_enabled === '1',
@@ -180,9 +245,19 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return;
   }
 
-  if (user.is_active !== 1) {
-    recordLoginAttempt({username, success: false, reason: 'Akoonku waa xiran yahay (Inactive)', ipAddress: ip});
-    res.status(403).json({error: 'Akoonkan waa la joojiyay. Fadlan la xiriir Maamulaha Sare.'});
+  if (user.is_active !== 1 || (user.status && user.status !== 'Active')) {
+    recordLoginAttempt({
+      username,
+      success: false,
+      reason: `Akoonku ma shaqaynayo (${user.status || 'Inactive'})`,
+      ipAddress: ip,
+    });
+    res.status(403).json({
+      error:
+        user.status === 'Suspended'
+          ? 'Akoonkan si ku meel gaar ah ayaa loo hakiyay (Suspended). La xiriir Maamulaha Sare.'
+          : 'Akoonkan waa la joojiyay (Inactive). Fadlan la xiriir Maamulaha Sare.',
+    });
     return;
   }
 
@@ -230,16 +305,25 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     action: 'LOGIN',
     module: 'auth',
     targetId: user.id,
+    station: user.station,
     details: 'Isticmaaluhu wuxuu si guul leh u galay nidaamka PPCMS.',
     ipAddress: ip,
   });
 
   let parsedPermissions: AppModule[] = [];
   try {
-    parsedPermissions = JSON.parse(user.permissions);
+    const raw = JSON.parse(user.permissions);
+    if (Array.isArray(raw)) {
+      parsedPermissions = raw.filter((m): m is AppModule =>
+        typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
+      );
+    }
   } catch {
     parsedPermissions = [];
   }
+
+  const isSuperAdmin = user.role === 'SUPER_ADMIN';
+  const actionPerms = parseActionPermissions(user.action_permissions, user.can_delete_records === 1, isSuperAdmin);
 
   res.json({
     token: session.token,
@@ -249,12 +333,15 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
       username: user.username,
       full_name: user.full_name,
       role: user.role,
+      role_title: isSuperAdmin ? 'Super Admin' : user.role_title || 'Police Officer',
+      status: user.status || 'Active',
       station: user.station,
       department: user.department,
       badge_number: user.badge_number,
-      must_change_password: user.must_change_password === 1,
-      permissions: user.role === 'SUPER_ADMIN' ? [...ALL_USER_MODULES] : parsedPermissions,
-      can_delete_records: user.role === 'SUPER_ADMIN' || user.can_delete_records === 1,
+      must_change_password: false,
+      permissions: isSuperAdmin ? [...ALL_USER_MODULES] : parsedPermissions,
+      action_permissions: actionPerms,
+      can_delete_records: isSuperAdmin || actionPerms.delete,
     },
   });
 });
@@ -269,6 +356,7 @@ app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res: Response) =>
     action: 'LOGOUT',
     module: 'auth',
     targetId: user.id,
+    station: user.station,
     details: 'Isticmaaluhu wuu ka baxay nidaamka.',
     ipAddress: getClientIp(req),
   });
@@ -283,6 +371,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res: Res
   const authUser = req.user!;
   const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
   const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  const rawNewUsername = typeof req.body?.newUsername === 'string' ? sanitizeText(req.body.newUsername, 60) : '';
 
   if (!currentPassword || !newPassword) {
     res.status(400).json({error: 'Fadlan buuxi ereyga sirta ah ee hadda iyo kan cusub.'});
@@ -293,6 +382,28 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res: Res
   if (!dbUser || !verifyPassword(currentPassword, dbUser.password_hash)) {
     res.status(401).json({error: 'Ereyga sirta ah ee hadda jira ma saxna.'});
     return;
+  }
+
+  let nextUsername = dbUser.username;
+  if (rawNewUsername && rawNewUsername !== dbUser.username) {
+    if (dbUser.role !== 'SUPER_ADMIN') {
+      res.status(403).json({error: 'Kaliya Maamulaha Sare ayaa beddeli kara magaca isticmaalaha.'});
+      return;
+    }
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(rawNewUsername)) {
+      res.status(400).json({
+        error: 'Magaca isticmaalaha waa inuu ka koobnaadaa 3 ilaa 40 xaraf (xarfo, tirooyin, ., _, -).',
+      });
+      return;
+    }
+    const existingOther = db
+      .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?')
+      .get(rawNewUsername, dbUser.id) as {id: string} | undefined;
+    if (existingOther) {
+      res.status(409).json({error: 'Magacan isticmaalaha horay ayuu u jiray. Dooro mid kale.'});
+      return;
+    }
+    nextUsername = rawNewUsername;
   }
 
   if (currentPassword === newPassword) {
@@ -307,143 +418,448 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res: Res
   }
 
   const newHash = hashPassword(newPassword);
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?').run(
-    newHash,
-    new Date().toISOString(),
-    authUser.id
-  );
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE users SET username = ?, password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?'
+  ).run(nextUsername, newHash, now, authUser.id);
 
   recordAuditLog({
     userId: authUser.id,
-    username: authUser.username,
+    username: nextUsername,
     userRole: authUser.role,
-    action: 'CHANGE_PASSWORD',
+    action: nextUsername !== dbUser.username ? 'UPDATE_CREDENTIALS' : 'CHANGE_PASSWORD',
     module: 'auth',
     targetId: authUser.id,
-    details: 'Ereyga sirta ah ayaa la beddelay.',
+    station: authUser.station,
+    details:
+      nextUsername !== dbUser.username
+        ? `Magaca isticmaalaha iyo ereyga sirta ah si joogto ah ayaa loo cusboonaysiiyay (${nextUsername}).`
+        : 'Ereyga sirta ah si joogto ah ayaa loo beddelay.',
     ipAddress: getClientIp(req),
   });
 
-  res.json({ok: true, mustChangePassword: false});
+  let parsedPermissions: AppModule[] = [];
+  try {
+    parsedPermissions = JSON.parse(dbUser.permissions);
+  } catch {
+    parsedPermissions = [];
+  }
+  const isSuperAdmin = dbUser.role === 'SUPER_ADMIN';
+  const actionPerms = parseActionPermissions(dbUser.action_permissions, dbUser.can_delete_records === 1, isSuperAdmin);
+
+  res.json({
+    ok: true,
+    mustChangePassword: false,
+    user: {
+      id: dbUser.id,
+      username: nextUsername,
+      full_name: dbUser.full_name,
+      role: dbUser.role,
+      role_title: isSuperAdmin ? 'Super Admin' : dbUser.role_title || 'Police Officer',
+      status: dbUser.status || 'Active',
+      station: dbUser.station,
+      department: dbUser.department,
+      badge_number: dbUser.badge_number,
+      must_change_password: false,
+      permissions: isSuperAdmin ? [...ALL_USER_MODULES] : parsedPermissions,
+      action_permissions: actionPerms,
+      can_delete_records: isSuperAdmin || actionPerms.delete,
+    },
+  });
 });
 
 // ============================================================================
-// OPERATIONAL DASHBOARD & MODULES (RBAC PROTECTED)
+// OPERATIONAL DASHBOARD & ANALYTICS (RBAC + STATION SCOPED)
 // ============================================================================
-app.get('/api/dashboard/summary', requireAuth, requirePasswordChanged, (req: AuthedRequest, res: Response) => {
+app.get('/api/dashboard/summary', requireAuth, (req: AuthedRequest, res: Response) => {
   const user = req.user!;
+  const isSuper = user.role === 'SUPER_ADMIN';
+  const isGlobal = isSuper || user.action_permissions.manage;
   const perms = new Set(user.permissions);
 
-  const criminalsCount = perms.has('criminals')
-    ? (db.prepare('SELECT COUNT(*) as count FROM criminals').get() as {count: number}).count
-    : null;
-  const wantedCount = perms.has('criminals')
-    ? (db.prepare("SELECT COUNT(*) as count FROM criminals WHERE status = 'Wanted'").get() as {count: number}).count
-    : null;
-  const openCasesCount = perms.has('cases')
-    ? (db.prepare("SELECT COUNT(*) as count FROM cases WHERE status IN ('Open', 'Under Review', 'In Court')").get() as {count: number}).count
-    : null;
-  const totalCasesCount = perms.has('cases')
-    ? (db.prepare('SELECT COUNT(*) as count FROM cases').get() as {count: number}).count
-    : null;
-  const evidenceCount = perms.has('evidence')
+  const canCriminals = isSuper || perms.has('criminals');
+  const canCases = isSuper || perms.has('cases');
+  const canEvidence = isSuper || perms.has('evidence');
+  const canOfficers = isSuper || perms.has('officers');
+  const canStations = isSuper || perms.has('stations');
+  const canComms = isSuper || perms.has('communications');
+
+  const allCases = canCases
+    ? (db.prepare('SELECT * FROM cases ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).filter(
+        (c) => Number(c.is_confidential) !== 1 || isGlobal || c.station_name === user.station
+      )
+    : [];
+  const visibleCases = isGlobal ? allCases : allCases.filter((c) => c.station_name === user.station);
+
+  const allCriminals = canCriminals
+    ? (db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).filter(
+        (r) => Number(r.is_confidential) !== 1 || isGlobal || r.station_name === user.station
+      )
+    : [];
+  const visibleCriminals = isGlobal ? allCriminals : allCriminals.filter((c) => c.station_name === user.station);
+
+  const allOfficers = canOfficers
+    ? (db.prepare('SELECT * FROM officers ORDER BY created_at DESC').all() as Array<Record<string, unknown>>)
+    : [];
+  const visibleOfficers = isGlobal ? allOfficers : allOfficers.filter((o) => o.station_name === user.station);
+
+  const allStations = canStations
+    ? (db.prepare('SELECT * FROM stations ORDER BY officer_count DESC').all() as Array<Record<string, unknown>>)
+    : [];
+
+  const allComms = canComms
+    ? (db.prepare('SELECT * FROM inter_station_requests ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>)
+    : [];
+  const visibleComms = isGlobal
+    ? allComms
+    : allComms.filter((r) => r.sending_station === user.station || r.receiving_station === user.station);
+
+  const evidenceCount = canEvidence
     ? (db.prepare('SELECT COUNT(*) as count FROM evidence').get() as {count: number}).count
     : null;
-  const officersCount = perms.has('officers')
-    ? (db.prepare('SELECT COUNT(*) as count FROM officers').get() as {count: number}).count
+
+  const activeStatuses = new Set(['Open', 'New', 'Under Investigation', 'Under Review', 'In Court', 'Transferred']);
+  const closedStatuses = new Set(['Closed', 'Archived']);
+  const pendingStatuses = new Set(['Pending']);
+
+  const totalUsers = isSuper
+    ? (db.prepare('SELECT COUNT(*) as count FROM users').get() as {count: number}).count
     : null;
-  const stationsCount = perms.has('stations')
-    ? (db.prepare('SELECT COUNT(*) as count FROM stations').get() as {count: number}).count
+  const activeUsers = isSuper
+    ? (db.prepare("SELECT COUNT(*) as count FROM users WHERE is_active = 1 AND status = 'Active'").get() as {count: number}).count
     : null;
 
-  const recentCases = perms.has('cases')
-    ? db.prepare('SELECT * FROM cases ORDER BY updated_at DESC LIMIT 5').all()
-    : [];
-  const recentCriminals = perms.has('criminals')
-    ? db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC LIMIT 5').all()
-    : [];
-  const stations = perms.has('stations')
-    ? db.prepare('SELECT * FROM stations ORDER BY officer_count DESC').all()
-    : [];
+  const pendingComms = canComms
+    ? visibleComms.filter((r) => r.status === 'Pending' || r.status === 'Received' || r.status === 'Under Review').length
+    : null;
+
+  // Chart datasets
+  const casesByRegionMap = new Map<string, number>();
+  for (const c of visibleCases) {
+    const reg = String(c.region || 'Puntland');
+    casesByRegionMap.set(reg, (casesByRegionMap.get(reg) || 0) + 1);
+  }
+  const casesByRegion = Array.from(casesByRegionMap.entries()).map(([label, value]) => ({label, value}));
+
+  const casesByMonthMap = new Map<string, number>();
+  for (const c of visibleCases) {
+    const month = String(c.incident_date || c.created_at || '').slice(0, 7) || '2026-12';
+    casesByMonthMap.set(month, (casesByMonthMap.get(month) || 0) + 1);
+  }
+  const casesByMonth = Array.from(casesByMonthMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(-6)
+    .map(([label, value]) => ({label, value}));
+
+  const criminalRegMap = new Map<string, number>();
+  for (const cr of visibleCriminals) {
+    const cat = String(cr.offense_category || 'Other').slice(0, 26);
+    criminalRegMap.set(cat, (criminalRegMap.get(cat) || 0) + 1);
+  }
+  const criminalsByCategory = Array.from(criminalRegMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([label, value]) => ({label, value}));
+
+  const officerStationMap = new Map<string, number>();
+  if (canStations && allStations.length > 0) {
+    for (const s of allStations) {
+      officerStationMap.set(String(s.district || s.region || s.name), Number(s.officer_count || 0));
+    }
+  } else {
+    for (const o of visibleOfficers) {
+      const st = String(o.station_name || 'Station');
+      officerStationMap.set(st, (officerStationMap.get(st) || 0) + 1);
+    }
+  }
+  const officersByStation = Array.from(officerStationMap.entries()).map(([label, value]) => ({label, value}));
+
+  const commStatusMap = new Map<string, number>();
+  for (const cm of visibleComms) {
+    const st = String(cm.status || 'Pending');
+    commStatusMap.set(st, (commStatusMap.get(st) || 0) + 1);
+  }
+  const communicationStats = Array.from(commStatusMap.entries()).map(([label, value]) => ({label, value}));
+
+  const recentActivities = isSuper
+    ? db.prepare('SELECT id, username, action, module, station, details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 8').all()
+    : db
+        .prepare(
+          'SELECT id, username, action, module, station, details, created_at FROM audit_logs WHERE user_id = ? OR station = ? ORDER BY created_at DESC LIMIT 8'
+        )
+        .all(user.id, user.station);
 
   res.json({
     counts: {
-      criminals: criminalsCount,
-      wanted: wantedCount,
-      openCases: openCasesCount,
-      totalCases: totalCasesCount,
+      criminals: canCriminals ? visibleCriminals.length : null,
+      wanted: canCriminals ? visibleCriminals.filter((c) => c.status === 'Wanted').length : null,
+      openCases: canCases ? visibleCases.filter((c) => activeStatuses.has(String(c.status))).length : null,
+      closedCases: canCases ? visibleCases.filter((c) => closedStatuses.has(String(c.status))).length : null,
+      pendingCases: canCases ? visibleCases.filter((c) => pendingStatuses.has(String(c.status))).length : null,
+      totalCases: canCases ? visibleCases.length : null,
       evidence: evidenceCount,
-      officers: officersCount,
-      stations: stationsCount,
+      officers: canOfficers ? visibleOfficers.length : null,
+      stations: canStations ? allStations.length : null,
+      totalUsers,
+      activeUsers,
+      pendingComms,
+      totalComms: canComms ? visibleComms.length : null,
     },
-    recentCases,
-    recentCriminals,
-    stations,
+    charts: {
+      casesByRegion,
+      casesByMonth,
+      criminalsByCategory,
+      officersByStation,
+      communicationStats,
+    },
+    recentCases: visibleCases.slice(0, 5),
+    recentCriminals: visibleCriminals.slice(0, 5),
+    stations: allStations,
+    recentActivities,
   });
 });
 
+// ============================================================================
 // CRIMINALS MODULE
-app.get('/api/criminals', requireAuth, requireModulePermission('criminals'), (_req: AuthedRequest, res: Response) => {
-  const rows = db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC').all();
-  res.json({items: rows});
-});
-
-app.post('/api/criminals', requireAuth, requireModulePermission('criminals'), (req: AuthedRequest, res: Response) => {
+// ============================================================================
+app.get('/api/criminals', requireAuth, requireModulePermission('criminals', 'view'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
-  const fullName = sanitizeText(req.body?.full_name, 140);
-  const offenseCategory = sanitizeText(req.body?.offense_category, 140);
-  const stationName = sanitizeText(req.body?.station_name, 140);
-  if (!fullName || !offenseCategory || !stationName) {
-    res.status(400).json({error: 'Magaca buuxa, nooca dembiga, iyo saldhigga waa lagama maarmaan.'});
-    return;
-  }
-
-  const id = `crm-${crypto.randomUUID().slice(0, 8)}`;
-  const recordNumber =
-    sanitizeText(req.body?.record_number, 40) ||
-    `PPCMS-CR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const now = new Date().toISOString();
-
-  db.prepare(
-    `INSERT INTO criminals (
-      id, record_number, full_name, alias, national_id, gender, dob, address,
-      offense_category, risk_level, status, station_name, notes, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    recordNumber,
-    fullName,
-    sanitizeText(req.body?.alias, 80) || '—',
-    sanitizeText(req.body?.national_id, 60) || '—',
-    sanitizeText(req.body?.gender, 30) || 'Lab',
-    sanitizeText(req.body?.dob, 30) || '',
-    sanitizeText(req.body?.address, 200) || '',
-    offenseCategory,
-    sanitizeText(req.body?.risk_level, 30) || 'Medium',
-    sanitizeText(req.body?.status, 40) || 'Under Investigation',
-    stationName,
-    sanitizeText(req.body?.notes, 800) || '',
-    user.username,
-    now,
-    now
+  const isGlobal = user.role === 'SUPER_ADMIN' || user.action_permissions.manage;
+  const rows = db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
+  const visible = rows.filter(
+    (r) => Number(r.is_confidential) !== 1 || isGlobal || r.station_name === user.station
   );
-
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'CREATE_CRIMINAL_RECORD',
-    module: 'criminals',
-    targetId: id,
-    details: `Waxaa la diiwaangeliyay eedaysane cusub: ${fullName} (${recordNumber}).`,
-    ipAddress: getClientIp(req),
-  });
-
-  const created = db.prepare('SELECT * FROM criminals WHERE id = ?').get(id);
-  res.status(201).json({item: created});
+  res.json({items: visible});
 });
 
-app.put('/api/criminals/:id', requireAuth, requireModulePermission('criminals'), (req: AuthedRequest, res: Response) => {
+app.post(
+  '/api/criminals',
+  requireAuth,
+  requireModulePermission('criminals', 'create'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const fullName = sanitizeText(req.body?.full_name, 140);
+    const offenseCategory = sanitizeText(req.body?.offense_category, 140);
+    const stationName = sanitizeText(req.body?.station_name, 140) || user.station || 'Saldhigga Dhexe ee Garoowe';
+    if (!fullName || !offenseCategory) {
+      res.status(400).json({error: 'Magaca buuxa iyo nooca dembiga waa lagama maarmaan.'});
+      return;
+    }
+
+    let photoPath = '';
+    if (req.file) {
+      try {
+        photoPath = saveValidatedRecordPhoto(req.file.buffer, 'criminal').filePath;
+      } catch {
+        res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+        return;
+      }
+    }
+
+    const parsedAge =
+      req.body?.age !== undefined && req.body?.age !== '' && req.body?.age !== null
+        ? Math.max(0, Math.min(120, parseInt(String(req.body.age), 10)))
+        : null;
+    const age = parsedAge !== null && Number.isFinite(parsedAge) ? parsedAge : null;
+
+    const id = `crm-${crypto.randomUUID().slice(0, 8)}`;
+    const recordNumber =
+      sanitizeText(req.body?.record_number, 40) ||
+      `PPCMS-CR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const now = new Date().toISOString();
+    const registrationDate = sanitizeText(req.body?.registration_date, 30) || now.slice(0, 10);
+    const region = sanitizeText(req.body?.region, 80) || resolveRegionForStation(stationName);
+    const isConfidential = req.body?.is_confidential === 'true' || req.body?.is_confidential === '1' || req.body?.is_confidential === true ? 1 : 0;
+
+    db.prepare(
+      `INSERT INTO criminals (
+        id, record_number, full_name, alias, national_id, gender, age, dob, address,
+        offense_category, case_number, registration_date, photo_path,
+        risk_level, status, station_name, region, is_confidential, notes, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      recordNumber,
+      fullName,
+      sanitizeText(req.body?.alias, 80) || '—',
+      sanitizeText(req.body?.national_id, 60) || '—',
+      sanitizeText(req.body?.gender, 30) || 'Lab',
+      age,
+      sanitizeText(req.body?.dob, 30) || '',
+      sanitizeText(req.body?.address, 200) || '',
+      offenseCategory,
+      sanitizeText(req.body?.case_number, 60) || '',
+      registrationDate,
+      photoPath,
+      sanitizeText(req.body?.risk_level, 30) || 'Medium',
+      sanitizeText(req.body?.status, 40) || 'Under Investigation',
+      stationName,
+      region,
+      isConfidential,
+      sanitizeText(req.body?.notes, 1000) || '',
+      user.full_name,
+      now,
+      now
+    );
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'CREATE_CRIMINAL_RECORD',
+      module: 'criminals',
+      targetId: id,
+      station: stationName,
+      details: `Waxaa la diiwaangeliyay eedaysane cusub: ${fullName} (${recordNumber}).`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.status(201).json({item: db.prepare('SELECT * FROM criminals WHERE id = ?').get(id)});
+  }
+);
+
+app.put(
+  '/api/criminals/:id',
+  requireAuth,
+  requireModulePermission('criminals', 'edit'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = sanitizeText(req.params.id, 60);
+    const existing = db.prepare('SELECT * FROM criminals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({error: 'Diiwaanka lama helin.'});
+      return;
+    }
+
+    let nextPhotoPath = typeof existing.photo_path === 'string' ? existing.photo_path : '';
+    if (req.file) {
+      try {
+        const saved = saveValidatedRecordPhoto(req.file.buffer, 'criminal');
+        safeRemoveRecordPhoto(nextPhotoPath);
+        nextPhotoPath = saved.filePath;
+      } catch {
+        res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+        return;
+      }
+    }
+
+    let nextAge: number | null = typeof existing.age === 'number' ? existing.age : null;
+    if (req.body?.age !== undefined) {
+      if (req.body.age === '' || req.body.age === null) {
+        nextAge = null;
+      } else {
+        const parsed = parseInt(String(req.body.age), 10);
+        if (Number.isFinite(parsed)) {
+          nextAge = Math.max(0, Math.min(120, parsed));
+        }
+      }
+    }
+
+    const nextStation = sanitizeText(req.body?.station_name, 140) || String(existing.station_name);
+    const nextRegion =
+      req.body?.region !== undefined
+        ? sanitizeText(req.body.region, 80) || resolveRegionForStation(nextStation)
+        : String(existing.region || resolveRegionForStation(nextStation));
+    const nextConf =
+      req.body?.is_confidential !== undefined
+        ? req.body.is_confidential === 'true' || req.body.is_confidential === '1' || req.body.is_confidential === true
+          ? 1
+          : 0
+        : Number(existing.is_confidential || 0);
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE criminals SET
+        full_name = ?, alias = ?, national_id = ?, gender = ?, age = ?, dob = ?, address = ?,
+        offense_category = ?, case_number = ?, registration_date = ?, photo_path = ?,
+        risk_level = ?, status = ?, station_name = ?, region = ?, is_confidential = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      sanitizeText(req.body?.full_name, 140) || String(existing.full_name),
+      req.body?.alias !== undefined ? sanitizeText(req.body.alias, 80) : String(existing.alias || ''),
+      req.body?.national_id !== undefined ? sanitizeText(req.body.national_id, 60) : String(existing.national_id || ''),
+      sanitizeText(req.body?.gender, 30) || String(existing.gender),
+      nextAge,
+      req.body?.dob !== undefined ? sanitizeText(req.body.dob, 30) : String(existing.dob || ''),
+      req.body?.address !== undefined ? sanitizeText(req.body.address, 200) : String(existing.address || ''),
+      sanitizeText(req.body?.offense_category, 140) || String(existing.offense_category),
+      req.body?.case_number !== undefined ? sanitizeText(req.body.case_number, 60) : String(existing.case_number || ''),
+      req.body?.registration_date !== undefined
+        ? sanitizeText(req.body.registration_date, 30) || String(existing.registration_date || now.slice(0, 10))
+        : String(existing.registration_date || now.slice(0, 10)),
+      nextPhotoPath,
+      sanitizeText(req.body?.risk_level, 30) || String(existing.risk_level),
+      sanitizeText(req.body?.status, 40) || String(existing.status),
+      nextStation,
+      nextRegion,
+      nextConf,
+      req.body?.notes !== undefined ? sanitizeText(req.body.notes, 1000) : String(existing.notes || ''),
+      now,
+      id
+    );
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'UPDATE_CRIMINAL_RECORD',
+      module: 'criminals',
+      targetId: id,
+      station: nextStation,
+      details: `Waxaa la cusboonaysiiyay diiwaanka ${String(existing.record_number)}.`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({item: db.prepare('SELECT * FROM criminals WHERE id = ?').get(id)});
+  }
+);
+
+app.post(
+  '/api/criminals/:id/photo',
+  requireAuth,
+  requireModulePermission('criminals', 'edit'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = sanitizeText(req.params.id, 60);
+    const existing = db.prepare('SELECT * FROM criminals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({error: 'Diiwaanka lama helin.'});
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({error: 'Fadlan soo xul sawirka (JPG, JPEG, PNG, ama WEBP).'});
+      return;
+    }
+
+    try {
+      const saved = saveValidatedRecordPhoto(req.file.buffer, 'criminal');
+      safeRemoveRecordPhoto(typeof existing.photo_path === 'string' ? existing.photo_path : '');
+      const now = new Date().toISOString();
+      db.prepare('UPDATE criminals SET photo_path = ?, updated_at = ? WHERE id = ?').run(saved.filePath, now, id);
+
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userRole: user.role,
+        action: 'UPDATE_CRIMINAL_PHOTO',
+        module: 'criminals',
+        targetId: id,
+        station: String(existing.station_name || user.station),
+        details: `Sawirka eedaysanaha ${String(existing.full_name)} (${String(existing.record_number)}) waa la cusboonaysiiyay.`,
+        ipAddress: getClientIp(req),
+      });
+
+      res.json({item: db.prepare('SELECT * FROM criminals WHERE id = ?').get(id)});
+    } catch {
+      res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+    }
+  }
+);
+
+app.delete('/api/criminals/:id', requireAuth, requireModulePermission('criminals', 'delete'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
   const existing = db.prepare('SELECT * FROM criminals WHERE id = ?').get(id) as Record<string, string> | undefined;
@@ -451,51 +867,7 @@ app.put('/api/criminals/:id', requireAuth, requireModulePermission('criminals'),
     res.status(404).json({error: 'Diiwaanka lama helin.'});
     return;
   }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE criminals SET
-      full_name = ?, alias = ?, national_id = ?, gender = ?, dob = ?, address = ?,
-      offense_category = ?, risk_level = ?, status = ?, station_name = ?, notes = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    sanitizeText(req.body?.full_name, 140) || existing.full_name,
-    sanitizeText(req.body?.alias, 80) || existing.alias,
-    sanitizeText(req.body?.national_id, 60) || existing.national_id,
-    sanitizeText(req.body?.gender, 30) || existing.gender,
-    sanitizeText(req.body?.dob, 30) ?? existing.dob,
-    sanitizeText(req.body?.address, 200) ?? existing.address,
-    sanitizeText(req.body?.offense_category, 140) || existing.offense_category,
-    sanitizeText(req.body?.risk_level, 30) || existing.risk_level,
-    sanitizeText(req.body?.status, 40) || existing.status,
-    sanitizeText(req.body?.station_name, 140) || existing.station_name,
-    sanitizeText(req.body?.notes, 800) ?? existing.notes,
-    now,
-    id
-  );
-
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'UPDATE_CRIMINAL_RECORD',
-    module: 'criminals',
-    targetId: id,
-    details: `Waxaa la cusboonaysiiyay diiwaanka ${existing.record_number}.`,
-    ipAddress: getClientIp(req),
-  });
-
-  res.json({item: db.prepare('SELECT * FROM criminals WHERE id = ?').get(id)});
-});
-
-app.delete('/api/criminals/:id', requireAuth, requireModulePermission('criminals', true), (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  const id = sanitizeText(req.params.id, 60);
-  const existing = db.prepare('SELECT * FROM criminals WHERE id = ?').get(id) as Record<string, string> | undefined;
-  if (!existing) {
-    res.status(404).json({error: 'Diiwaanka lama helin.'});
-    return;
-  }
+  safeRemoveRecordPhoto(existing.photo_path);
   db.prepare('DELETE FROM criminals WHERE id = ?').run(id);
   recordAuditLog({
     userId: user.id,
@@ -504,25 +876,33 @@ app.delete('/api/criminals/:id', requireAuth, requireModulePermission('criminals
     action: 'DELETE_CRIMINAL_RECORD',
     module: 'criminals',
     targetId: id,
+    station: existing.station_name,
     details: `Waxaa la tirtiray diiwaanka dambiilaha ${existing.full_name} (${existing.record_number}).`,
     ipAddress: getClientIp(req),
   });
   res.json({ok: true});
 });
 
+// ============================================================================
 // CASES MODULE
-app.get('/api/cases', requireAuth, requireModulePermission('cases'), (_req: AuthedRequest, res: Response) => {
-  const rows = db.prepare('SELECT * FROM cases ORDER BY updated_at DESC').all();
-  res.json({items: rows});
+// ============================================================================
+app.get('/api/cases', requireAuth, requireModulePermission('cases', 'view'), (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const isGlobal = user.role === 'SUPER_ADMIN' || user.action_permissions.manage;
+  const rows = db.prepare('SELECT * FROM cases ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
+  const visible = rows.filter(
+    (c) => Number(c.is_confidential) !== 1 || isGlobal || c.station_name === user.station
+  );
+  res.json({items: visible});
 });
 
-app.post('/api/cases', requireAuth, requireModulePermission('cases'), (req: AuthedRequest, res: Response) => {
+app.post('/api/cases', requireAuth, requireModulePermission('cases', 'create'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const title = sanitizeText(req.body?.title, 180);
   const crimeType = sanitizeText(req.body?.crime_type, 100);
-  const stationName = sanitizeText(req.body?.station_name, 140);
-  const leadOfficer = sanitizeText(req.body?.lead_officer, 140);
-  const summary = sanitizeText(req.body?.summary, 1000);
+  const stationName = sanitizeText(req.body?.station_name, 140) || user.station;
+  const leadOfficer = sanitizeText(req.body?.lead_officer, 140) || user.full_name;
+  const summary = sanitizeText(req.body?.summary, 1500);
   if (!title || !crimeType || !stationName || !leadOfficer) {
     res.status(400).json({error: 'Cinwaanka kiiska, nooca dembiga, saldhigga, iyo sarkaalka hoggaaminaya waa waajib.'});
     return;
@@ -532,27 +912,48 @@ app.post('/api/cases', requireAuth, requireModulePermission('cases'), (req: Auth
   const caseNumber =
     sanitizeText(req.body?.case_number, 40) ||
     `PL-CID-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+  const status = sanitizeText(req.body?.status, 40) || 'New';
+  const region = sanitizeText(req.body?.region, 80) || resolveRegionForStation(stationName);
+  const authorizedNotes = sanitizeText(req.body?.authorized_notes, 1500);
+  const isConfidential = req.body?.is_confidential === true || req.body?.is_confidential === 1 ? 1 : 0;
   const now = new Date().toISOString();
 
   db.prepare(
     `INSERT INTO cases (
-      id, case_number, title, crime_type, priority, status, station_name, lead_officer,
-      suspect_name, incident_date, summary, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      id, case_number, title, crime_type, priority, status, station_name, region, lead_officer,
+      suspect_name, incident_date, summary, authorized_notes, is_confidential, created_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     caseNumber,
     title,
     crimeType,
     sanitizeText(req.body?.priority, 30) || 'Medium',
-    sanitizeText(req.body?.status, 40) || 'Open',
+    status,
     stationName,
+    region,
     leadOfficer,
     sanitizeText(req.body?.suspect_name, 140) || 'La baarayo',
     sanitizeText(req.body?.incident_date, 30) || now.slice(0, 10),
     summary || 'Baaritaan bilow ah ayaa socda.',
-    user.username,
+    authorizedNotes,
+    isConfidential,
+    user.full_name,
     now,
+    now
+  );
+
+  db.prepare(
+    `INSERT INTO case_history (id, case_id, action, old_status, new_status, note, actor_id, actor_name, station_name, created_at)
+     VALUES (?, ?, 'CASE_CREATED', '', ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `ch-${crypto.randomUUID().slice(0, 8)}`,
+    id,
+    status,
+    `Kiis cusub ayaa la furay: ${title}`,
+    user.id,
+    user.full_name,
+    stationName,
     now
   );
 
@@ -563,40 +964,111 @@ app.post('/api/cases', requireAuth, requireModulePermission('cases'), (req: Auth
     action: 'CREATE_CASE',
     module: 'cases',
     targetId: id,
+    station: stationName,
     details: `Kiis cusub ayaa la furay: ${caseNumber} — ${title}.`,
     ipAddress: getClientIp(req),
+  });
+
+  createNotification({
+    targetStation: stationName,
+    type: 'NEW_CASE',
+    title: `Kiis Cusub: ${caseNumber}`,
+    message: `${title} (${stationName})`,
+    relatedId: id,
+    relatedModule: 'cases',
+    createdBy: user.full_name,
+  });
+
+  createNotification({
+    targetRole: 'SUPER_ADMIN',
+    type: 'NEW_CASE',
+    title: `Kiis Cusub: ${caseNumber}`,
+    message: `${title} — ${stationName}`,
+    relatedId: id,
+    relatedModule: 'cases',
+    createdBy: user.full_name,
   });
 
   res.status(201).json({item: db.prepare('SELECT * FROM cases WHERE id = ?').get(id)});
 });
 
-app.put('/api/cases/:id', requireAuth, requireModulePermission('cases'), (req: AuthedRequest, res: Response) => {
+app.put('/api/cases/:id', requireAuth, requireModulePermission('cases', 'edit'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
-  const existing = db.prepare('SELECT * FROM cases WHERE id = ?').get(id) as Record<string, string> | undefined;
+  const existing = db.prepare('SELECT * FROM cases WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({error: 'Kiiska lama helin.'});
     return;
   }
+
+  const nextStatus = sanitizeText(req.body?.status, 40) || String(existing.status);
+  const nextStation = sanitizeText(req.body?.station_name, 140) || String(existing.station_name);
+  const nextRegion =
+    req.body?.region !== undefined
+      ? sanitizeText(req.body.region, 80) || resolveRegionForStation(nextStation)
+      : String(existing.region || resolveRegionForStation(nextStation));
+  const nextConf =
+    req.body?.is_confidential !== undefined
+      ? req.body.is_confidential === true || req.body.is_confidential === 1
+        ? 1
+        : 0
+      : Number(existing.is_confidential || 0);
+
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE cases SET
-      title = ?, crime_type = ?, priority = ?, status = ?, station_name = ?,
-      lead_officer = ?, suspect_name = ?, incident_date = ?, summary = ?, updated_at = ?
+      title = ?, crime_type = ?, priority = ?, status = ?, station_name = ?, region = ?,
+      lead_officer = ?, suspect_name = ?, incident_date = ?, summary = ?, authorized_notes = ?, is_confidential = ?, updated_at = ?
      WHERE id = ?`
   ).run(
-    sanitizeText(req.body?.title, 180) || existing.title,
-    sanitizeText(req.body?.crime_type, 100) || existing.crime_type,
-    sanitizeText(req.body?.priority, 30) || existing.priority,
-    sanitizeText(req.body?.status, 40) || existing.status,
-    sanitizeText(req.body?.station_name, 140) || existing.station_name,
-    sanitizeText(req.body?.lead_officer, 140) || existing.lead_officer,
-    sanitizeText(req.body?.suspect_name, 140) ?? existing.suspect_name,
-    sanitizeText(req.body?.incident_date, 30) || existing.incident_date,
-    sanitizeText(req.body?.summary, 1000) ?? existing.summary,
+    sanitizeText(req.body?.title, 180) || String(existing.title),
+    sanitizeText(req.body?.crime_type, 100) || String(existing.crime_type),
+    sanitizeText(req.body?.priority, 30) || String(existing.priority),
+    nextStatus,
+    nextStation,
+    nextRegion,
+    sanitizeText(req.body?.lead_officer, 140) || String(existing.lead_officer),
+    req.body?.suspect_name !== undefined ? sanitizeText(req.body.suspect_name, 140) : String(existing.suspect_name || ''),
+    sanitizeText(req.body?.incident_date, 30) || String(existing.incident_date),
+    req.body?.summary !== undefined ? sanitizeText(req.body.summary, 1500) : String(existing.summary || ''),
+    req.body?.authorized_notes !== undefined
+      ? sanitizeText(req.body.authorized_notes, 1500)
+      : String(existing.authorized_notes || ''),
+    nextConf,
     now,
     id
   );
+
+  const statusChanged = nextStatus !== String(existing.status);
+  db.prepare(
+    `INSERT INTO case_history (id, case_id, action, old_status, new_status, note, actor_id, actor_name, station_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `ch-${crypto.randomUUID().slice(0, 8)}`,
+    id,
+    statusChanged ? 'STATUS_CHANGED' : 'CASE_UPDATED',
+    String(existing.status),
+    nextStatus,
+    statusChanged
+      ? `Xaaladda kiiska waxaa loo beddelay ${nextStatus} (hore: ${String(existing.status)}).`
+      : 'Macluumaadka kiiska waa la cusboonaysiiyay.',
+    user.id,
+    user.full_name,
+    nextStation,
+    now
+  );
+
+  if (statusChanged) {
+    createNotification({
+      targetStation: nextStation,
+      type: 'CASE_STATUS',
+      title: `Isbeddel Xaalad Kiis: ${String(existing.case_number)}`,
+      message: `Xaaladda kiiska waxaa loo beddelay: ${nextStatus}.`,
+      relatedId: id,
+      relatedModule: 'cases',
+      createdBy: user.full_name,
+    });
+  }
 
   recordAuditLog({
     userId: user.id,
@@ -605,14 +1077,15 @@ app.put('/api/cases/:id', requireAuth, requireModulePermission('cases'), (req: A
     action: 'UPDATE_CASE',
     module: 'cases',
     targetId: id,
-    details: `Kiiska ${existing.case_number} waa la cusboonaysiiyay.`,
+    station: nextStation,
+    details: `Kiiska ${String(existing.case_number)} waa la cusboonaysiiyay (${nextStatus}).`,
     ipAddress: getClientIp(req),
   });
 
   res.json({item: db.prepare('SELECT * FROM cases WHERE id = ?').get(id)});
 });
 
-app.delete('/api/cases/:id', requireAuth, requireModulePermission('cases', true), (req: AuthedRequest, res: Response) => {
+app.delete('/api/cases/:id', requireAuth, requireModulePermission('cases', 'delete'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
   const existing = db.prepare('SELECT * FROM cases WHERE id = ?').get(id) as Record<string, string> | undefined;
@@ -620,6 +1093,8 @@ app.delete('/api/cases/:id', requireAuth, requireModulePermission('cases', true)
     res.status(404).json({error: 'Kiiska lama helin.'});
     return;
   }
+  db.prepare('DELETE FROM case_attachments WHERE case_id = ?').run(id);
+  db.prepare('DELETE FROM case_history WHERE case_id = ?').run(id);
   db.prepare('DELETE FROM cases WHERE id = ?').run(id);
   recordAuditLog({
     userId: user.id,
@@ -628,19 +1103,22 @@ app.delete('/api/cases/:id', requireAuth, requireModulePermission('cases', true)
     action: 'DELETE_CASE',
     module: 'cases',
     targetId: id,
+    station: existing.station_name,
     details: `Kiiska ${existing.case_number} waa la tirtiray.`,
     ipAddress: getClientIp(req),
   });
   res.json({ok: true});
 });
 
+// ============================================================================
 // EVIDENCE MODULE
-app.get('/api/evidence', requireAuth, requireModulePermission('evidence'), (_req: AuthedRequest, res: Response) => {
+// ============================================================================
+app.get('/api/evidence', requireAuth, requireModulePermission('evidence', 'view'), (_req: AuthedRequest, res: Response) => {
   const rows = db.prepare('SELECT * FROM evidence ORDER BY created_at DESC').all();
   res.json({items: rows});
 });
 
-app.post('/api/evidence', requireAuth, requireModulePermission('evidence'), (req: AuthedRequest, res: Response) => {
+app.post('/api/evidence', requireAuth, requireModulePermission('evidence', 'create'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const caseNumber = sanitizeText(req.body?.case_number, 60);
   const itemName = sanitizeText(req.body?.item_name, 160);
@@ -682,6 +1160,7 @@ app.post('/api/evidence', requireAuth, requireModulePermission('evidence'), (req
     action: 'CREATE_EVIDENCE',
     module: 'evidence',
     targetId: id,
+    station: user.station,
     details: `Caddayn cusub ayaa la diiwaangeliyay: ${evidenceCode} (${itemName}).`,
     ipAddress: getClientIp(req),
   });
@@ -689,7 +1168,7 @@ app.post('/api/evidence', requireAuth, requireModulePermission('evidence'), (req
   res.status(201).json({item: db.prepare('SELECT * FROM evidence WHERE id = ?').get(id)});
 });
 
-app.put('/api/evidence/:id', requireAuth, requireModulePermission('evidence'), (req: AuthedRequest, res: Response) => {
+app.put('/api/evidence/:id', requireAuth, requireModulePermission('evidence', 'edit'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
   const existing = db.prepare('SELECT * FROM evidence WHERE id = ?').get(id) as Record<string, string> | undefined;
@@ -710,7 +1189,7 @@ app.put('/api/evidence/:id', requireAuth, requireModulePermission('evidence'), (
     sanitizeText(req.body?.custody_location, 160) || existing.custody_location,
     sanitizeText(req.body?.collected_by, 120) || existing.collected_by,
     sanitizeText(req.body?.chain_status, 60) || existing.chain_status,
-    sanitizeText(req.body?.description, 600) ?? existing.description,
+    req.body?.description !== undefined ? sanitizeText(req.body.description, 600) : existing.description,
     id
   );
 
@@ -721,6 +1200,7 @@ app.put('/api/evidence/:id', requireAuth, requireModulePermission('evidence'), (
     action: 'UPDATE_EVIDENCE',
     module: 'evidence',
     targetId: id,
+    station: user.station,
     details: `Xogta caddaynta ${existing.evidence_code} waa la cusboonaysiiyay.`,
     ipAddress: getClientIp(req),
   });
@@ -728,7 +1208,7 @@ app.put('/api/evidence/:id', requireAuth, requireModulePermission('evidence'), (
   res.json({item: db.prepare('SELECT * FROM evidence WHERE id = ?').get(id)});
 });
 
-app.delete('/api/evidence/:id', requireAuth, requireModulePermission('evidence', true), (req: AuthedRequest, res: Response) => {
+app.delete('/api/evidence/:id', requireAuth, requireModulePermission('evidence', 'delete'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
   const existing = db.prepare('SELECT * FROM evidence WHERE id = ?').get(id) as Record<string, string> | undefined;
@@ -744,65 +1224,248 @@ app.delete('/api/evidence/:id', requireAuth, requireModulePermission('evidence',
     action: 'DELETE_EVIDENCE',
     module: 'evidence',
     targetId: id,
+    station: user.station,
     details: `Caddaynta ${existing.evidence_code} waa la tirtiray.`,
     ipAddress: getClientIp(req),
   });
   res.json({ok: true});
 });
 
+// ============================================================================
 // OFFICERS MODULE
-app.get('/api/officers', requireAuth, requireModulePermission('officers'), (_req: AuthedRequest, res: Response) => {
+// ============================================================================
+app.get('/api/officers', requireAuth, requireModulePermission('officers', 'view'), (_req: AuthedRequest, res: Response) => {
   const rows = db.prepare('SELECT * FROM officers ORDER BY created_at DESC').all();
   res.json({items: rows});
 });
 
-app.post('/api/officers', requireAuth, requireModulePermission('officers'), (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  const fullName = sanitizeText(req.body?.full_name, 140);
-  const badgeNumber = sanitizeText(req.body?.badge_number, 40);
-  const rank = sanitizeText(req.body?.rank, 80);
-  const stationName = sanitizeText(req.body?.station_name, 140);
-  if (!fullName || !badgeNumber || !rank || !stationName) {
-    res.status(400).json({error: 'Magaca sarkaalka, lambarka aqoonsiga, darajada, iyo saldhigga waa waajib.'});
-    return;
-  }
-  const id = `off-${crypto.randomUUID().slice(0, 8)}`;
-  const now = new Date().toISOString();
-  try {
+app.post(
+  '/api/officers',
+  requireAuth,
+  requireModulePermission('officers', 'create'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const fullName = sanitizeText(req.body?.full_name, 140);
+    const badgeNumber = sanitizeText(req.body?.badge_number, 40);
+    const rank = sanitizeText(req.body?.rank, 80);
+    const stationName = sanitizeText(req.body?.station_name, 140) || user.station || 'Saldhigga Dhexe ee Garoowe';
+    if (!fullName || !badgeNumber || !rank) {
+      res.status(400).json({error: 'Magaca sarkaalka, lambarka aqoonsiga (Officer ID), iyo darajada waa waajib.'});
+      return;
+    }
+
+    let photoPath = '';
+    if (req.file) {
+      try {
+        photoPath = saveValidatedRecordPhoto(req.file.buffer, 'officer').filePath;
+      } catch {
+        res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+        return;
+      }
+    }
+
+    const id = `off-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const registrationDate = sanitizeText(req.body?.registration_date, 30) || now.slice(0, 10);
+    const gender = sanitizeText(req.body?.gender, 30) || 'Lab';
+    const region = sanitizeText(req.body?.region, 80) || resolveRegionForStation(stationName);
+    const district = sanitizeText(req.body?.district, 80);
+
+    try {
+      db.prepare(
+        `INSERT INTO officers (
+          id, badge_number, full_name, gender, rank, station_name, region, district,
+          department, phone, address, registration_date, photo_path, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        badgeNumber,
+        fullName,
+        gender,
+        rank,
+        stationName,
+        region,
+        district,
+        sanitizeText(req.body?.department, 120) || 'Roondada & Amniga',
+        sanitizeText(req.body?.phone, 40) || '+252 90',
+        sanitizeText(req.body?.address, 200) || '',
+        registrationDate,
+        photoPath,
+        sanitizeText(req.body?.status, 40) || 'On Duty',
+        now
+      );
+    } catch {
+      safeRemoveRecordPhoto(photoPath);
+      res.status(409).json({error: 'Lambarkan aqoonsiga sarkaalka horay ayuu u diiwaangashan yahay.'});
+      return;
+    }
+
     db.prepare(
-      `INSERT INTO officers (id, badge_number, full_name, rank, station_name, department, phone, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO officer_history (id, officer_id, action, details, actor_name, created_at)
+       VALUES (?, ?, 'OFFICER_REGISTERED', ?, ?, ?)`
     ).run(
+      `oh-${crypto.randomUUID().slice(0, 8)}`,
       id,
-      badgeNumber,
-      fullName,
-      rank,
-      stationName,
-      sanitizeText(req.body?.department, 120) || 'Roondada & Amniga',
-      sanitizeText(req.body?.phone, 40) || '+252 90',
-      sanitizeText(req.body?.status, 40) || 'On Duty',
+      `Sarkaal cusub ayaa lagu daray saldhigga ${stationName} (Darajada: ${rank}).`,
+      user.full_name,
       now
     );
-  } catch {
-    res.status(409).json({error: 'Lambarkan aqoonsiga sarkaalka horay ayuu u diiwaangashan yahay.'});
-    return;
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'CREATE_OFFICER',
+      module: 'officers',
+      targetId: id,
+      station: stationName,
+      details: `Sarkaal cusub ayaa la diiwaangeliyay: ${fullName} (${badgeNumber}).`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.status(201).json({item: db.prepare('SELECT * FROM officers WHERE id = ?').get(id)});
   }
+);
 
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'CREATE_OFFICER',
-    module: 'officers',
-    targetId: id,
-    details: `Sarkaal cusub ayaa la diiwaangeliyay: ${fullName} (${badgeNumber}).`,
-    ipAddress: getClientIp(req),
-  });
+app.put(
+  '/api/officers/:id',
+  requireAuth,
+  requireModulePermission('officers', 'edit'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = sanitizeText(req.params.id, 60);
+    const existing = db.prepare('SELECT * FROM officers WHERE id = ?').get(id) as Record<string, string> | undefined;
+    if (!existing) {
+      res.status(404).json({error: 'Sarkaalka lama helin.'});
+      return;
+    }
 
-  res.status(201).json({item: db.prepare('SELECT * FROM officers WHERE id = ?').get(id)});
-});
+    let nextPhotoPath = existing.photo_path || '';
+    if (req.file) {
+      try {
+        const saved = saveValidatedRecordPhoto(req.file.buffer, 'officer');
+        safeRemoveRecordPhoto(nextPhotoPath);
+        nextPhotoPath = saved.filePath;
+      } catch {
+        res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+        return;
+      }
+    }
 
-app.put('/api/officers/:id', requireAuth, requireModulePermission('officers'), (req: AuthedRequest, res: Response) => {
+    const nextBadge = sanitizeText(req.body?.badge_number, 40) || existing.badge_number;
+    const nextStation = sanitizeText(req.body?.station_name, 140) || existing.station_name;
+    const nextRank = sanitizeText(req.body?.rank, 80) || existing.rank;
+    const nextStatus = sanitizeText(req.body?.status, 40) || existing.status;
+    const nextRegion =
+      req.body?.region !== undefined
+        ? sanitizeText(req.body.region, 80) || resolveRegionForStation(nextStation)
+        : existing.region || resolveRegionForStation(nextStation);
+
+    try {
+      db.prepare(
+        `UPDATE officers SET
+          badge_number = ?, full_name = ?, gender = ?, rank = ?, station_name = ?, region = ?, district = ?,
+          department = ?, phone = ?, address = ?, registration_date = ?, photo_path = ?, status = ?
+         WHERE id = ?`
+      ).run(
+        nextBadge,
+        sanitizeText(req.body?.full_name, 140) || existing.full_name,
+        sanitizeText(req.body?.gender, 30) || existing.gender || 'Lab',
+        nextRank,
+        nextStation,
+        nextRegion,
+        req.body?.district !== undefined ? sanitizeText(req.body.district, 80) : existing.district || '',
+        sanitizeText(req.body?.department, 120) || existing.department,
+        sanitizeText(req.body?.phone, 40) || existing.phone,
+        req.body?.address !== undefined ? sanitizeText(req.body.address, 200) : existing.address || '',
+        req.body?.registration_date !== undefined
+          ? sanitizeText(req.body.registration_date, 30) || existing.registration_date || existing.created_at.slice(0, 10)
+          : existing.registration_date || existing.created_at.slice(0, 10),
+        nextPhotoPath,
+        nextStatus,
+        id
+      );
+    } catch {
+      res.status(409).json({error: 'Lambarkan aqoonsiga sarkaalka horay ayuu u diiwaangashan yahay.'});
+      return;
+    }
+
+    const changes: string[] = [];
+    if (nextStation !== existing.station_name) changes.push(`Saldhig: ${existing.station_name} → ${nextStation}`);
+    if (nextRank !== existing.rank) changes.push(`Darajo: ${existing.rank} → ${nextRank}`);
+    if (nextStatus !== existing.status) changes.push(`Xaalad: ${existing.status} → ${nextStatus}`);
+
+    db.prepare(
+      `INSERT INTO officer_history (id, officer_id, action, details, actor_name, created_at)
+       VALUES (?, ?, 'OFFICER_UPDATED', ?, ?, ?)`
+    ).run(
+      `oh-${crypto.randomUUID().slice(0, 8)}`,
+      id,
+      changes.length > 0 ? changes.join(' · ') : 'Macluumaadka sarkaalka waa la cusboonaysiiyay.',
+      user.full_name,
+      new Date().toISOString()
+    );
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'UPDATE_OFFICER',
+      module: 'officers',
+      targetId: id,
+      station: nextStation,
+      details: `Xogta sarkaalka ${nextBadge} waa la cusboonaysiiyay.`,
+      ipAddress: getClientIp(req),
+    });
+    res.json({item: db.prepare('SELECT * FROM officers WHERE id = ?').get(id)});
+  }
+);
+
+app.post(
+  '/api/officers/:id/photo',
+  requireAuth,
+  requireModulePermission('officers', 'edit'),
+  uploadRecordPhotoMulter.single('photo'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = sanitizeText(req.params.id, 60);
+    const existing = db.prepare('SELECT * FROM officers WHERE id = ?').get(id) as Record<string, string> | undefined;
+    if (!existing) {
+      res.status(404).json({error: 'Sarkaalka lama helin.'});
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({error: 'Fadlan soo xul sawirka (JPG, JPEG, PNG, ama WEBP).'});
+      return;
+    }
+
+    try {
+      const saved = saveValidatedRecordPhoto(req.file.buffer, 'officer');
+      safeRemoveRecordPhoto(existing.photo_path);
+      db.prepare('UPDATE officers SET photo_path = ? WHERE id = ?').run(saved.filePath, id);
+
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userRole: user.role,
+        action: 'UPDATE_OFFICER_PHOTO',
+        module: 'officers',
+        targetId: id,
+        station: existing.station_name,
+        details: `Sawirka sarkaalka ${existing.full_name} (${existing.badge_number}) waa la cusboonaysiiyay.`,
+        ipAddress: getClientIp(req),
+      });
+
+      res.json({item: db.prepare('SELECT * FROM officers WHERE id = ?').get(id)});
+    } catch {
+      res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, JPEG, PNG, WEBP oo keliya, ugu badnaan 5MB).'});
+    }
+  }
+);
+
+app.delete('/api/officers/:id', requireAuth, requireModulePermission('officers', 'delete'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = sanitizeText(req.params.id, 60);
   const existing = db.prepare('SELECT * FROM officers WHERE id = ?').get(id) as Record<string, string> | undefined;
@@ -810,38 +1473,8 @@ app.put('/api/officers/:id', requireAuth, requireModulePermission('officers'), (
     res.status(404).json({error: 'Sarkaalka lama helin.'});
     return;
   }
-  db.prepare(
-    `UPDATE officers SET full_name = ?, rank = ?, station_name = ?, department = ?, phone = ?, status = ? WHERE id = ?`
-  ).run(
-    sanitizeText(req.body?.full_name, 140) || existing.full_name,
-    sanitizeText(req.body?.rank, 80) || existing.rank,
-    sanitizeText(req.body?.station_name, 140) || existing.station_name,
-    sanitizeText(req.body?.department, 120) || existing.department,
-    sanitizeText(req.body?.phone, 40) || existing.phone,
-    sanitizeText(req.body?.status, 40) || existing.status,
-    id
-  );
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'UPDATE_OFFICER',
-    module: 'officers',
-    targetId: id,
-    details: `Xogta sarkaalka ${existing.badge_number} waa la cusboonaysiiyay.`,
-    ipAddress: getClientIp(req),
-  });
-  res.json({item: db.prepare('SELECT * FROM officers WHERE id = ?').get(id)});
-});
-
-app.delete('/api/officers/:id', requireAuth, requireModulePermission('officers', true), (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  const id = sanitizeText(req.params.id, 60);
-  const existing = db.prepare('SELECT * FROM officers WHERE id = ?').get(id) as Record<string, string> | undefined;
-  if (!existing) {
-    res.status(404).json({error: 'Sarkaalka lama helin.'});
-    return;
-  }
+  safeRemoveRecordPhoto(existing.photo_path);
+  db.prepare('DELETE FROM officer_history WHERE officer_id = ?').run(id);
   db.prepare('DELETE FROM officers WHERE id = ?').run(id);
   recordAuditLog({
     userId: user.id,
@@ -850,112 +1483,281 @@ app.delete('/api/officers/:id', requireAuth, requireModulePermission('officers',
     action: 'DELETE_OFFICER',
     module: 'officers',
     targetId: id,
+    station: existing.station_name,
     details: `Sarkaalka ${existing.full_name} (${existing.badge_number}) waa la tirtiray.`,
     ipAddress: getClientIp(req),
   });
   res.json({ok: true});
 });
 
-// STATIONS MODULE
-app.get('/api/stations', requireAuth, requireModulePermission('stations'), (_req: AuthedRequest, res: Response) => {
+// ============================================================================
+// STATIONS MODULE (UPGRADED WITH COMMANDER PHOTO, STATION LOGO, DISTRICT, EMAIL, ADDRESS)
+// ============================================================================
+app.get('/api/stations', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  // Allow authenticated users with stations OR communications access to list station directory
+  if (
+    user.role !== 'SUPER_ADMIN' &&
+    !user.permissions.includes('stations') &&
+    !user.permissions.includes('communications') &&
+    !user.permissions.includes('criminals') &&
+    !user.permissions.includes('cases') &&
+    !user.permissions.includes('officers')
+  ) {
+    res.status(403).json({error: 'Ma lihid oggolaansho.'});
+    return;
+  }
   const rows = db.prepare('SELECT * FROM stations ORDER BY name ASC').all();
   res.json({items: rows});
 });
 
-app.post('/api/stations', requireAuth, requireModulePermission('stations'), (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  const name = sanitizeText(req.body?.name, 140);
-  const region = sanitizeText(req.body?.region, 80);
-  const commander = sanitizeText(req.body?.commander, 140);
-  if (!name || !region || !commander) {
-    res.status(400).json({error: 'Magaca saldhigga, gobolka, iyo taliyaha waa waajib.'});
-    return;
+app.post(
+  '/api/stations',
+  requireAuth,
+  requireModulePermission('stations', 'create'),
+  uploadRecordPhotoMulter.fields([
+    {name: 'commander_photo', maxCount: 1},
+    {name: 'station_logo', maxCount: 1},
+  ]),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const name = sanitizeText(req.body?.name, 140);
+    const region = sanitizeText(req.body?.region, 80);
+    const district = sanitizeText(req.body?.district, 80);
+    const commander = sanitizeText(req.body?.commander, 140);
+    if (!name || !region || !commander) {
+      res.status(400).json({error: 'Magaca saldhigga, gobolka, iyo taliyaha waa waajib.'});
+      return;
+    }
+
+    const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    let commanderPhotoPath = '';
+    let stationLogoPath = '';
+    try {
+      if (files.commander_photo?.[0]) {
+        commanderPhotoPath = saveValidatedRecordPhoto(files.commander_photo[0].buffer, 'cmd').filePath;
+      }
+      if (files.station_logo?.[0]) {
+        stationLogoPath = saveValidatedRecordPhoto(files.station_logo[0].buffer, 'stlogo').filePath;
+      }
+    } catch {
+      safeRemoveRecordPhoto(commanderPhotoPath);
+      safeRemoveRecordPhoto(stationLogoPath);
+      res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, PNG, WEBP, ugu badnaan 5MB).'});
+      return;
+    }
+
+    const id = `st-${crypto.randomUUID().slice(0, 8)}`;
+    const code = sanitizeText(req.body?.code, 30) || `PL-${region.slice(0, 3).toUpperCase()}-${Math.floor(10 + Math.random() * 89)}`;
+    const officerCount = Math.max(0, parseInt(String(req.body?.officer_count ?? 25), 10) || 0);
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO stations (
+        id, code, name, region, district, commander, commander_photo_path,
+        phone, email, address, logo_path, officer_count, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      code,
+      name,
+      region,
+      district,
+      commander,
+      commanderPhotoPath,
+      sanitizeText(req.body?.phone, 40) || '+252 90',
+      sanitizeText(req.body?.email, 120) || '',
+      sanitizeText(req.body?.address, 200) || '',
+      stationLogoPath,
+      officerCount,
+      sanitizeText(req.body?.status, 30) || 'Active',
+      now
+    );
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'CREATE_STATION',
+      module: 'stations',
+      targetId: id,
+      station: name,
+      details: `Saldhig cusub ayaa la diiwaangeliyay: ${name} (${region}).`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.status(201).json({item: db.prepare('SELECT * FROM stations WHERE id = ?').get(id)});
   }
-  const id = `st-${crypto.randomUUID().slice(0, 8)}`;
-  const code = sanitizeText(req.body?.code, 30) || `PL-${region.slice(0, 3).toUpperCase()}-${Math.floor(10 + Math.random() * 89)}`;
-  const officerCount = Math.max(0, parseInt(String(req.body?.officer_count ?? 25), 10) || 0);
-  const now = new Date().toISOString();
+);
 
-  db.prepare(
-    `INSERT INTO stations (id, code, name, region, commander, phone, officer_count, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    code,
-    name,
-    region,
-    commander,
-    sanitizeText(req.body?.phone, 40) || '+252 90',
-    officerCount,
-    sanitizeText(req.body?.status, 30) || 'Active',
-    now
-  );
+app.put(
+  '/api/stations/:id',
+  requireAuth,
+  requireModulePermission('stations', 'edit'),
+  uploadRecordPhotoMulter.fields([
+    {name: 'commander_photo', maxCount: 1},
+    {name: 'station_logo', maxCount: 1},
+  ]),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = sanitizeText(req.params.id, 60);
+    const existing = db.prepare('SELECT * FROM stations WHERE id = ?').get(id) as Record<string, string | number> | undefined;
+    if (!existing) {
+      res.status(404).json({error: 'Saldhigga lama helin.'});
+      return;
+    }
 
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'CREATE_STATION',
-    module: 'stations',
-    targetId: id,
-    details: `Saldhig cusub ayaa la diiwaangeliyay: ${name} (${region}).`,
-    ipAddress: getClientIp(req),
-  });
+    const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    let commanderPhotoPath = String(existing.commander_photo_path || '');
+    let stationLogoPath = String(existing.logo_path || '');
+    try {
+      if (files.commander_photo?.[0]) {
+        const saved = saveValidatedRecordPhoto(files.commander_photo[0].buffer, 'cmd');
+        safeRemoveRecordPhoto(commanderPhotoPath);
+        commanderPhotoPath = saved.filePath;
+      }
+      if (files.station_logo?.[0]) {
+        const saved = saveValidatedRecordPhoto(files.station_logo[0].buffer, 'stlogo');
+        safeRemoveRecordPhoto(stationLogoPath);
+        stationLogoPath = saved.filePath;
+      }
+    } catch {
+      res.status(400).json({error: 'Sawirku ma aha nooc la oggol yahay (JPG, PNG, WEBP, ugu badnaan 5MB).'});
+      return;
+    }
 
-  res.status(201).json({item: db.prepare('SELECT * FROM stations WHERE id = ?').get(id)});
-});
+    db.prepare(
+      `UPDATE stations SET
+        code = ?, name = ?, region = ?, district = ?, commander = ?, commander_photo_path = ?,
+        phone = ?, email = ?, address = ?, logo_path = ?, officer_count = ?, status = ?
+       WHERE id = ?`
+    ).run(
+      sanitizeText(req.body?.code, 30) || String(existing.code),
+      sanitizeText(req.body?.name, 140) || String(existing.name),
+      sanitizeText(req.body?.region, 80) || String(existing.region),
+      req.body?.district !== undefined ? sanitizeText(req.body.district, 80) : String(existing.district || ''),
+      sanitizeText(req.body?.commander, 140) || String(existing.commander),
+      commanderPhotoPath,
+      sanitizeText(req.body?.phone, 40) || String(existing.phone),
+      req.body?.email !== undefined ? sanitizeText(req.body.email, 120) : String(existing.email || ''),
+      req.body?.address !== undefined ? sanitizeText(req.body.address, 200) : String(existing.address || ''),
+      stationLogoPath,
+      req.body?.officer_count !== undefined
+        ? Math.max(0, parseInt(String(req.body.officer_count), 10) || 0)
+        : existing.officer_count,
+      sanitizeText(req.body?.status, 30) || String(existing.status),
+      id
+    );
 
-app.put('/api/stations/:id', requireAuth, requireModulePermission('stations'), (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  const id = sanitizeText(req.params.id, 60);
-  const existing = db.prepare('SELECT * FROM stations WHERE id = ?').get(id) as Record<string, string | number> | undefined;
-  if (!existing) {
-    res.status(404).json({error: 'Saldhigga lama helin.'});
-    return;
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'UPDATE_STATION',
+      module: 'stations',
+      targetId: id,
+      station: String(existing.name),
+      details: `Saldhigga ${existing.name} waa la cusboonaysiiyay.`,
+      ipAddress: getClientIp(req),
+    });
+    res.json({item: db.prepare('SELECT * FROM stations WHERE id = ?').get(id)});
   }
-  db.prepare(
-    `UPDATE stations SET name = ?, region = ?, commander = ?, phone = ?, officer_count = ?, status = ? WHERE id = ?`
-  ).run(
-    sanitizeText(req.body?.name, 140) || String(existing.name),
-    sanitizeText(req.body?.region, 80) || String(existing.region),
-    sanitizeText(req.body?.commander, 140) || String(existing.commander),
-    sanitizeText(req.body?.phone, 40) || String(existing.phone),
-    req.body?.officer_count !== undefined ? Math.max(0, parseInt(String(req.body.officer_count), 10) || 0) : existing.officer_count,
-    sanitizeText(req.body?.status, 30) || String(existing.status),
-    id
-  );
-  recordAuditLog({
-    userId: user.id,
-    username: user.username,
-    userRole: user.role,
-    action: 'UPDATE_STATION',
-    module: 'stations',
-    targetId: id,
-    details: `Saldhigga ${existing.name} waa la cusboonaysiiyay.`,
-    ipAddress: getClientIp(req),
-  });
-  res.json({item: db.prepare('SELECT * FROM stations WHERE id = ?').get(id)});
-});
+);
 
-// REPORTS MODULE
-app.get('/api/reports/summary', requireAuth, requireModulePermission('reports'), (req: AuthedRequest, res: Response) => {
+// ============================================================================
+// REPORTS MODULE (WITH FILTERING BY PERIOD, REGION, STATION, & REPORT TYPE)
+// ============================================================================
+app.get('/api/reports/summary', requireAuth, requireModulePermission('reports', 'view'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
+  const isSuper = user.role === 'SUPER_ADMIN';
+  const isGlobal = isSuper || user.action_permissions.manage;
   const perms = new Set(user.permissions);
+
+  const period = sanitizeText(req.query.period, 20) || 'all';
+  const regionFilter = sanitizeText(req.query.region, 80).toLowerCase();
+  const stationFilter = sanitizeText(req.query.station, 140).toLowerCase();
+  const dateFrom = sanitizeText(req.query.dateFrom, 20);
+  const dateTo = sanitizeText(req.query.dateTo, 20);
+
+  const today = new Date();
+  let effectiveFrom = dateFrom;
+  if (!effectiveFrom && period === 'daily') {
+    effectiveFrom = today.toISOString().slice(0, 10);
+  } else if (!effectiveFrom && period === 'monthly') {
+    effectiveFrom = `${today.toISOString().slice(0, 7)}-01`;
+  } else if (!effectiveFrom && period === 'annual') {
+    effectiveFrom = `${today.getUTCFullYear()}-01-01`;
+  }
+
+  const filterRow = (recDate: string, recRegion: string, recStation: string) => {
+    if (effectiveFrom && recDate && recDate < effectiveFrom) return false;
+    if (dateTo && recDate && recDate > dateTo) return false;
+    if (regionFilter && recRegion.toLowerCase() !== regionFilter) return false;
+    if (stationFilter && !recStation.toLowerCase().includes(stationFilter)) return false;
+    return true;
+  };
+
+  const criminals =
+    isSuper || perms.has('criminals')
+      ? (db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).filter(
+          (r) =>
+            (Number(r.is_confidential) !== 1 || isGlobal || r.station_name === user.station) &&
+            filterRow(String(r.registration_date || ''), String(r.region || ''), String(r.station_name || ''))
+        )
+      : [];
+
+  const cases =
+    isSuper || perms.has('cases')
+      ? (db.prepare('SELECT * FROM cases ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).filter(
+          (c) =>
+            (Number(c.is_confidential) !== 1 || isGlobal || c.station_name === user.station) &&
+            filterRow(String(c.incident_date || ''), String(c.region || ''), String(c.station_name || ''))
+        )
+      : [];
+
+  const evidence =
+    isSuper || perms.has('evidence')
+      ? (db.prepare('SELECT * FROM evidence ORDER BY created_at DESC').all() as Array<Record<string, unknown>>).filter((e) =>
+          filterRow(String(e.collected_at || ''), '', '')
+        )
+      : [];
+
+  const officers =
+    isSuper || perms.has('officers')
+      ? (db.prepare('SELECT * FROM officers ORDER BY created_at DESC').all() as Array<Record<string, unknown>>).filter((o) =>
+          filterRow(String(o.registration_date || ''), String(o.region || ''), String(o.station_name || ''))
+        )
+      : [];
+
+  const stations =
+    isSuper || perms.has('stations')
+      ? (db.prepare('SELECT * FROM stations ORDER BY name ASC').all() as Array<Record<string, unknown>>).filter((s) =>
+          filterRow('', String(s.region || ''), String(s.name || ''))
+        )
+      : [];
+
+  const communications =
+    isSuper || perms.has('communications')
+      ? (db.prepare('SELECT * FROM inter_station_requests ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).filter(
+          (r) =>
+            (isGlobal || r.sending_station === user.station || r.receiving_station === user.station) &&
+            filterRow(
+              String(r.request_date || ''),
+              '',
+              `${String(r.sending_station || '')} ${String(r.receiving_station || '')}`
+            )
+        )
+      : [];
+
   res.json({
     generatedAt: new Date().toISOString(),
     generatedBy: user.full_name,
-    criminals: perms.has('criminals') || user.role === 'SUPER_ADMIN'
-      ? db.prepare('SELECT * FROM criminals ORDER BY updated_at DESC').all()
-      : [],
-    cases: perms.has('cases') || user.role === 'SUPER_ADMIN'
-      ? db.prepare('SELECT * FROM cases ORDER BY updated_at DESC').all()
-      : [],
-    evidence: perms.has('evidence') || user.role === 'SUPER_ADMIN'
-      ? db.prepare('SELECT * FROM evidence ORDER BY created_at DESC').all()
-      : [],
-    stations: perms.has('stations') || user.role === 'SUPER_ADMIN'
-      ? db.prepare('SELECT * FROM stations ORDER BY name ASC').all()
-      : [],
+    criminals,
+    cases,
+    evidence,
+    officers,
+    stations,
+    communications,
   });
 });
 
@@ -980,6 +1782,10 @@ app.put('/api/admin/settings', requireAuth, requireSuperAdmin, (req: AuthedReque
     'require_strong_password',
     'max_login_attempts',
     'session_timeout_minutes',
+    'primary_color',
+    'accent_color',
+    'auto_backup_enabled',
+    'auto_backup_interval_hours',
   ];
 
   const updates = req.body?.settings;
@@ -1003,8 +1809,14 @@ app.put('/api/admin/settings', requireAuth, requireSuperAdmin, (req: AuthedReque
       if (key === 'session_timeout_minutes') {
         val = String(Math.max(15, Math.min(1440, parseInt(val, 10) || 120)));
       }
-      if (key === 'require_strong_password') {
+      if (key === 'require_strong_password' || key === 'auto_backup_enabled') {
         val = val === '1' || val === 'true' ? '1' : '0';
+      }
+      if (key === 'auto_backup_interval_hours') {
+        val = String(Math.max(1, Math.min(168, parseInt(val, 10) || 24)));
+      }
+      if ((key === 'primary_color' || key === 'accent_color') && !/^#[0-9a-fA-F]{6}$/.test(val)) {
+        continue;
       }
       setSetting(key, val);
     }
@@ -1016,7 +1828,8 @@ app.put('/api/admin/settings', requireAuth, requireSuperAdmin, (req: AuthedReque
     userRole: user.role,
     action: 'UPDATE_SYSTEM_SETTINGS',
     module: 'admin_settings',
-    details: 'Dejinta guud ama amniga nidaamka waa la cusboonaysiiyay.',
+    station: user.station,
+    details: 'Dejinta guud, midabada, kaydinta, ama amniga nidaamka waa la cusboonaysiiyay.',
     ipAddress: getClientIp(req),
   });
 
@@ -1064,6 +1877,7 @@ app.post('/api/admin/logos', requireAuth, requireSuperAdmin, uploadLogoMulter.si
       action: 'UPLOAD_LOGO',
       module: 'branding',
       targetId: id,
+      station: user.station,
       details: `Astaan cusub ayaa la soo geliyay: ${name}.`,
       ipAddress: getClientIp(req),
     });
@@ -1107,6 +1921,7 @@ app.put('/api/admin/logos/:id/replace', requireAuth, requireSuperAdmin, uploadLo
       action: 'REPLACE_LOGO',
       module: 'branding',
       targetId: id,
+      station: user.station,
       details: `Sawirka astaanta (${newName}) waa la beddelay.`,
       ipAddress: getClientIp(req),
     });
@@ -1133,6 +1948,7 @@ app.put('/api/admin/logos/:id/activate', requireAuth, requireSuperAdmin, (req: A
     action: 'ACTIVATE_LOGO',
     module: 'branding',
     targetId: id,
+    station: user.station,
     details: `Astaanta shaqaynaysa waxaa loo doortay: ${existing.name}.`,
     ipAddress: getClientIp(req),
   });
@@ -1166,6 +1982,7 @@ app.delete('/api/admin/logos/:id', requireAuth, requireSuperAdmin, (req: AuthedR
     action: 'DELETE_LOGO',
     module: 'branding',
     targetId: id,
+    station: user.station,
     details: `Astaanta duugowday waa la tirtiray: ${existing.name}.`,
     ipAddress: getClientIp(req),
   });
@@ -1220,6 +2037,7 @@ app.post('/api/admin/homepage-images', requireAuth, requireSuperAdmin, uploadPho
       action: 'UPLOAD_HOMEPAGE_IMAGE',
       module: 'homepage',
       targetId: id,
+      station: user.station,
       details: `Sawir cusub ayaa lagu daray bogga hore: ${title}.`,
       ipAddress: getClientIp(req),
     });
@@ -1252,6 +2070,7 @@ app.put('/api/admin/homepage-images/reorder', requireAuth, requireSuperAdmin, (r
     userRole: user.role,
     action: 'REORDER_HOMEPAGE_IMAGES',
     module: 'homepage',
+    station: user.station,
     details: 'Kala horraynta sawirrada bogga hore waa la beddelay.',
     ipAddress: getClientIp(req),
   });
@@ -1285,6 +2104,7 @@ app.put('/api/admin/homepage-images/:id/replace', requireAuth, requireSuperAdmin
       action: 'REPLACE_HOMEPAGE_IMAGE',
       module: 'homepage',
       targetId: id,
+      station: user.station,
       details: `Sawirka bogga hore (${existing.title}) waa la beddelay.`,
       ipAddress: getClientIp(req),
     });
@@ -1335,6 +2155,7 @@ app.put('/api/admin/homepage-images/:id', requireAuth, requireSuperAdmin, (req: 
     action: 'UPDATE_HOMEPAGE_IMAGE',
     module: 'homepage',
     targetId: id,
+    station: user.station,
     details: `Xogta sawirka bogga hore (${title}) waa la cusboonaysiiyay.`,
     ipAddress: getClientIp(req),
   });
@@ -1367,6 +2188,7 @@ app.put('/api/admin/homepage-settings', requireAuth, requireSuperAdmin, (req: Au
     userRole: user.role,
     action: 'UPDATE_HOMEPAGE_SETTINGS',
     module: 'homepage',
+    station: user.station,
     details: 'Dejinta bandhigga sawirrada bogga hore (slideshow) waa la cusboonaysiiyay.',
     ipAddress: getClientIp(req),
   });
@@ -1412,6 +2234,7 @@ app.delete('/api/admin/homepage-images/:id', requireAuth, requireSuperAdmin, (re
     action: 'DELETE_HOMEPAGE_IMAGE',
     module: 'homepage',
     targetId: id,
+    station: user.station,
     details: `Sawirka bogga hore waa la tirtiray: ${existing.title}.`,
     ipAddress: getClientIp(req),
   });
@@ -1419,12 +2242,14 @@ app.delete('/api/admin/homepage-images/:id', requireAuth, requireSuperAdmin, (re
   res.json({ok: true});
 });
 
+// ============================================================================
 // USER MANAGEMENT (SUPER ADMIN ONLY — STRICTLY CREATES ORDINARY 'USER' ACCOUNTS ONLY)
+// ============================================================================
 app.get('/api/admin/users', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
   const rows = db
     .prepare(
-      `SELECT id, username, full_name, role, station, department, badge_number, is_active,
-              must_change_password, permissions, can_delete_records, failed_attempts,
+      `SELECT id, username, full_name, role, role_title, status, station, department, badge_number, is_active,
+              must_change_password, permissions, action_permissions, can_delete_records, failed_attempts,
               locked_until, last_login_at, created_at, updated_at
        FROM users ORDER BY CASE WHEN role = 'SUPER_ADMIN' THEN 0 ELSE 1 END, created_at DESC`
     )
@@ -1433,16 +2258,26 @@ app.get('/api/admin/users', requireAuth, requireSuperAdmin, (_req: AuthedRequest
   const users = rows.map((u) => {
     let perms: AppModule[] = [];
     try {
-      perms = JSON.parse(u.permissions);
+      const parsed = JSON.parse(u.permissions);
+      if (Array.isArray(parsed)) {
+        perms = parsed.filter((m): m is AppModule =>
+          typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
+        );
+      }
     } catch {
       perms = [];
     }
+    const isSuper = u.role === 'SUPER_ADMIN';
+    const actionPerms = parseActionPermissions(u.action_permissions, u.can_delete_records === 1, isSuper);
     return {
       ...u,
+      role_title: isSuper ? 'Super Admin' : u.role_title || 'Police Officer',
+      status: u.status || (u.is_active === 1 ? 'Active' : 'Inactive'),
       is_active: u.is_active === 1,
-      must_change_password: u.must_change_password === 1,
-      can_delete_records: u.can_delete_records === 1,
-      permissions: u.role === 'SUPER_ADMIN' ? [...ALL_USER_MODULES] : perms,
+      must_change_password: false,
+      can_delete_records: isSuper || actionPerms.delete,
+      permissions: isSuper ? [...ALL_USER_MODULES] : perms,
+      action_permissions: actionPerms,
     };
   });
 
@@ -1454,6 +2289,8 @@ app.post('/api/admin/users', requireAuth, requireSuperAdmin, (req: AuthedRequest
   const username = sanitizeText(req.body?.username, 60);
   const tempPassword = typeof req.body?.password === 'string' ? req.body.password : '';
   const fullName = sanitizeText(req.body?.full_name, 140);
+  const roleTitle = sanitizeText(req.body?.role_title, 80) || 'Police Officer';
+  const statusVal = sanitizeText(req.body?.status, 30) || 'Active';
   const station = sanitizeText(req.body?.station, 140);
   const department = sanitizeText(req.body?.department, 140);
   const badgeNumber = sanitizeText(req.body?.badge_number, 40) || `PL-${Math.floor(2000 + Math.random() * 7999)}`;
@@ -1480,24 +2317,58 @@ app.post('/api/admin/users', requireAuth, requireSuperAdmin, (req: AuthedRequest
   }
 
   const rawPerms = Array.isArray(req.body?.permissions) ? req.body.permissions : ['dashboard'];
-  const validPerms = rawPerms.filter((m: unknown): m is AppModule =>
-    typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
+  const validPerms = rawPerms.filter(
+    (m: unknown): m is AppModule => typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
   );
   if (!validPerms.includes('dashboard')) {
     validPerms.unshift('dashboard');
   }
 
-  const canDelete = req.body?.can_delete_records === true ? 1 : 0;
+  const incomingActions = req.body?.action_permissions && typeof req.body.action_permissions === 'object' ? req.body.action_permissions : {};
+  const actionPerms = parseActionPermissions(
+    JSON.stringify({
+      view: incomingActions.view !== false,
+      create: incomingActions.create !== false,
+      edit: incomingActions.edit !== false,
+      delete: Boolean(incomingActions.delete || req.body?.can_delete_records === true),
+      approve: Boolean(incomingActions.approve),
+      export_pdf: incomingActions.export_pdf !== false,
+      download: incomingActions.download !== false,
+      manage: Boolean(incomingActions.manage),
+    }),
+    Boolean(req.body?.can_delete_records === true),
+    false
+  );
+
+  const validStatus = ['Active', 'Inactive', 'Suspended'].includes(statusVal) ? statusVal : 'Active';
+  const isActiveInt = validStatus === 'Active' ? 1 : 0;
+  const canDelete = actionPerms.delete ? 1 : 0;
   const id = `usr-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
 
   try {
     db.prepare(
       `INSERT INTO users (
-        id, username, password_hash, full_name, role, station, department, badge_number,
-        is_active, must_change_password, permissions, can_delete_records, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'USER', ?, ?, ?, 1, 1, ?, ?, ?, ?)`
-    ).run(id, username, hashPassword(tempPassword), fullName, station, department, badgeNumber, JSON.stringify(validPerms), canDelete, now, now);
+        id, username, password_hash, full_name, role, role_title, status, station, department, badge_number,
+        is_active, must_change_password, permissions, action_permissions, can_delete_records, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'USER', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      username,
+      hashPassword(tempPassword),
+      fullName,
+      roleTitle,
+      validStatus,
+      station,
+      department,
+      badgeNumber,
+      isActiveInt,
+      JSON.stringify(validPerms),
+      JSON.stringify(actionPerms),
+      canDelete,
+      now,
+      now
+    );
   } catch {
     res.status(409).json({error: 'Magacan isticmaalaha horay ayuu u jiray. Fadlan dooro mid kale.'});
     return;
@@ -1510,8 +2381,18 @@ app.post('/api/admin/users', requireAuth, requireSuperAdmin, (req: AuthedRequest
     action: 'CREATE_USER',
     module: 'user_management',
     targetId: id,
-    details: `Akoon USER cusub ayaa loo abuuray ${fullName} (${username}) — Saldhigga: ${station}.`,
+    station,
+    details: `Akoon USER cusub (${roleTitle}) ayaa loo abuuray ${fullName} (${username}) — Saldhigga: ${station}.`,
     ipAddress: getClientIp(req),
+  });
+
+  createNotification({
+    targetUserId: id,
+    type: 'ACCOUNT_CREATED',
+    title: 'Akoonkaaga PPCMS Waa La Diyaariyay',
+    message: `Ku soo dhawoow ${fullName}. Waxaa laguu qoondeeyay doorka ${roleTitle} ee ${station}.`,
+    relatedModule: 'profile',
+    createdBy: admin.full_name,
   });
 
   res.status(201).json({ok: true, id});
@@ -1532,7 +2413,10 @@ app.put('/api/admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequ
   }
 
   if (target.role === 'SUPER_ADMIN') {
-    // Allow updating Super Admin profile metadata only, never deactivating or changing role
+    if (req.body?.is_active === false || (req.body?.status && req.body.status !== 'Active')) {
+      res.status(403).json({error: 'Lama joojin karo lamana hakin karo akoonka Maamulaha Sare.'});
+      return;
+    }
     db.prepare('UPDATE users SET full_name = ?, station = ?, department = ?, updated_at = ? WHERE id = ?').run(
       sanitizeText(req.body?.full_name, 140) || target.full_name,
       sanitizeText(req.body?.station, 140) || target.station,
@@ -1545,27 +2429,51 @@ app.put('/api/admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequ
   }
 
   const rawPerms = Array.isArray(req.body?.permissions) ? req.body.permissions : JSON.parse(target.permissions);
-  const validPerms = rawPerms.filter((m: unknown): m is AppModule =>
-    typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
+  const validPerms = rawPerms.filter(
+    (m: unknown): m is AppModule => typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
   );
-  const isActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : target.is_active;
-  const canDelete = req.body?.can_delete_records !== undefined ? (req.body.can_delete_records ? 1 : 0) : target.can_delete_records;
+
+  let nextStatus = target.status || (target.is_active === 1 ? 'Active' : 'Inactive');
+  if (req.body?.status && ['Active', 'Inactive', 'Suspended'].includes(String(req.body.status))) {
+    nextStatus = String(req.body.status);
+  } else if (req.body?.is_active !== undefined) {
+    nextStatus = req.body.is_active ? 'Active' : 'Inactive';
+  }
+  const isActive = nextStatus === 'Active' ? 1 : 0;
+
+  let actionPerms = parseActionPermissions(target.action_permissions, target.can_delete_records === 1, false);
+  if (req.body?.action_permissions && typeof req.body.action_permissions === 'object') {
+    const incoming = req.body.action_permissions as Partial<Record<ActionPermission, unknown>>;
+    for (const k of ALL_ACTION_PERMISSIONS) {
+      if (typeof incoming[k] === 'boolean') {
+        actionPerms[k] = incoming[k] as boolean;
+      }
+    }
+  }
+  if (typeof req.body?.can_delete_records === 'boolean') {
+    actionPerms.delete = req.body.can_delete_records;
+  }
+  const canDelete = actionPerms.delete ? 1 : 0;
+  const roleTitle = req.body?.role_title ? sanitizeText(req.body.role_title, 80) : target.role_title || 'Police Officer';
 
   db.prepare(
     `UPDATE users SET
-      full_name = ?, station = ?, department = ?, badge_number = ?,
-      is_active = ?, permissions = ?, can_delete_records = ?,
+      full_name = ?, role_title = ?, status = ?, station = ?, department = ?, badge_number = ?,
+      is_active = ?, permissions = ?, action_permissions = ?, can_delete_records = ?,
       failed_attempts = CASE WHEN ? = 1 THEN 0 ELSE failed_attempts END,
       locked_until = CASE WHEN ? = 1 THEN NULL ELSE locked_until END,
       updated_at = ?
      WHERE id = ?`
   ).run(
     sanitizeText(req.body?.full_name, 140) || target.full_name,
+    roleTitle,
+    nextStatus,
     sanitizeText(req.body?.station, 140) || target.station,
     sanitizeText(req.body?.department, 140) || target.department,
     sanitizeText(req.body?.badge_number, 40) || target.badge_number,
     isActive,
     JSON.stringify(validPerms),
+    JSON.stringify(actionPerms),
     canDelete,
     isActive,
     isActive,
@@ -1584,7 +2492,48 @@ app.put('/api/admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequ
     action: 'UPDATE_USER',
     module: 'user_management',
     targetId: id,
-    details: `Xogta & oggolaanshaha isticmaalaha ${target.username} waa la cusboonaysiiyay (Active=${isActive === 1}).`,
+    station: target.station,
+    details: `Xogta & oggolaanshaha isticmaalaha ${target.username} waa la cusboonaysiiyay (Status=${nextStatus}, Title=${roleTitle}).`,
+    ipAddress: getClientIp(req),
+  });
+
+  createNotification({
+    targetUserId: id,
+    type: 'PERMISSIONS_UPDATED',
+    title: 'Oggolaanshaha Akoonkaaga Waa La Cusboonaysiiyay',
+    message: `Maamulaha Sare wuxuu cusboonaysiiyay doorka (${roleTitle}) iyo xaaladda (${nextStatus}) akoonkaaga.`,
+    relatedModule: 'profile',
+    createdBy: admin.full_name,
+  });
+
+  res.json({ok: true});
+});
+
+app.delete('/api/admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+  const admin = req.user!;
+  const id = sanitizeText(req.params.id, 60);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRecord | undefined;
+  if (!target) {
+    res.status(404).json({error: 'Isticmaalaha lama helin.'});
+    return;
+  }
+  if (target.role === 'SUPER_ADMIN' || id === admin.id) {
+    res.status(403).json({error: 'Akoonka Maamulaha Sare lama tirtiri karo!'});
+    return;
+  }
+
+  db.prepare('UPDATE sessions SET revoked = 1 WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+
+  recordAuditLog({
+    userId: admin.id,
+    username: admin.username,
+    userRole: admin.role,
+    action: 'DELETE_USER',
+    module: 'user_management',
+    targetId: id,
+    station: target.station,
+    details: `Akoonka isticmaalaha caadiga ah ${target.full_name} (${target.username}) waa la tirtiray.`,
     ipAddress: getClientIp(req),
   });
 
@@ -1600,6 +2549,10 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireSuperAdmin, 
     res.status(404).json({error: 'Isticmaalaha lama helin.'});
     return;
   }
+  if (target.role === 'SUPER_ADMIN') {
+    res.status(403).json({error: 'Maamulaha Sare waa inuu beddelaa ereyga sirta isagoo adeegsanaya Dejinta Maamulaha Sare.'});
+    return;
+  }
   const policyError = validatePasswordAgainstPolicy(newPassword);
   if (policyError) {
     res.status(400).json({error: policyError});
@@ -1607,7 +2560,7 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireSuperAdmin, 
   }
 
   db.prepare(
-    'UPDATE users SET password_hash = ?, must_change_password = 1, failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
+    'UPDATE users SET password_hash = ?, must_change_password = 0, failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
   ).run(hashPassword(newPassword), new Date().toISOString(), id);
 
   db.prepare('UPDATE sessions SET revoked = 1 WHERE user_id = ?').run(id);
@@ -1619,6 +2572,7 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireSuperAdmin, 
     action: 'ADMIN_RESET_PASSWORD',
     module: 'user_management',
     targetId: id,
+    station: target.station,
     details: `Maamulaha Sare ayaa dib u dejiyay ereyga sirta ah ee ${target.username}.`,
     ipAddress: getClientIp(req),
   });
@@ -1628,25 +2582,27 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireSuperAdmin, 
 
 app.get('/api/admin/users/:id/activity', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
   const id = sanitizeText(req.params.id, 60);
-  const target = db.prepare('SELECT id, username, full_name FROM users WHERE id = ?').get(id) as {id: string; username: string; full_name: string} | undefined;
+  const target = db.prepare('SELECT id, username, full_name FROM users WHERE id = ?').get(id) as
+    | {id: string; username: string; full_name: string}
+    | undefined;
   if (!target) {
     res.status(404).json({error: 'Isticmaalaha lama helin.'});
     return;
   }
   const logs = db
-    .prepare('SELECT * FROM audit_logs WHERE user_id = ? OR username = ? ORDER BY created_at DESC LIMIT 50')
+    .prepare('SELECT * FROM audit_logs WHERE user_id = ? OR username = ? ORDER BY created_at DESC LIMIT 60')
     .all(id, target.username);
   res.json({user: target, logs});
 });
 
-// SECURITY LOGS, SESSIONS & BACKUP (SUPER ADMIN ONLY)
+// SECURITY LOGS, SESSIONS & JSON BACKUP (SUPER ADMIN ONLY)
 app.get('/api/admin/audit-logs', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
-  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200').all();
+  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 300').all();
   res.json({logs});
 });
 
 app.get('/api/admin/login-attempts', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
-  const attempts = db.prepare('SELECT * FROM login_attempts ORDER BY created_at DESC LIMIT 100').all();
+  const attempts = db.prepare('SELECT * FROM login_attempts ORDER BY created_at DESC LIMIT 120').all();
   res.json({attempts});
 });
 
@@ -1678,6 +2634,7 @@ app.post('/api/admin/sessions/:id/revoke', requireAuth, requireSuperAdmin, (req:
     action: 'REVOKE_SESSION',
     module: 'security',
     targetId: id,
+    station: admin.station,
     details: 'Fadhi isticmaale oo firfircoon ayaa la joojiyay.',
     ipAddress: getClientIp(req),
   });
@@ -1694,11 +2651,15 @@ app.get('/api/admin/backup', requireAuth, requireSuperAdmin, (req: AuthedRequest
     homepageImages: db.prepare('SELECT * FROM homepage_images').all(),
     stations: db.prepare('SELECT * FROM stations').all(),
     officers: db.prepare('SELECT * FROM officers').all(),
+    officerHistory: db.prepare('SELECT * FROM officer_history').all(),
     criminals: db.prepare('SELECT * FROM criminals').all(),
     cases: db.prepare('SELECT * FROM cases').all(),
+    caseHistory: db.prepare('SELECT * FROM case_history').all(),
     evidence: db.prepare('SELECT * FROM evidence').all(),
+    interStationRequests: db.prepare('SELECT * FROM inter_station_requests').all(),
+    interStationResponses: db.prepare('SELECT * FROM inter_station_responses').all(),
     users: db
-      .prepare('SELECT id, username, full_name, role, station, department, badge_number, is_active, permissions, can_delete_records, created_at FROM users')
+      .prepare('SELECT id, username, full_name, role, role_title, status, station, department, badge_number, is_active, permissions, action_permissions, can_delete_records, created_at FROM users')
       .all(),
   };
 
@@ -1708,6 +2669,7 @@ app.get('/api/admin/backup', requireAuth, requireSuperAdmin, (req: AuthedRequest
     userRole: admin.role,
     action: 'EXPORT_BACKUP',
     module: 'security',
+    station: admin.station,
     details: 'Kaydka xogta rasmiga ah ee nidaamka (Backup JSON) ayaa la soo dejiyay.',
     ipAddress: getClientIp(req),
   });
@@ -1715,11 +2677,14 @@ app.get('/api/admin/backup', requireAuth, requireSuperAdmin, (req: AuthedRequest
   res.json(backup);
 });
 
+// Register all extended routes (Inter-station comms, case attachments/history, search, notifications, SQLite backups/restore)
+registerExtendedRoutes(app);
+
 // Multer error handler
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err instanceof multer.MulterError) {
     if (err.code === 'LIMIT_FILE_SIZE') {
-      res.status(400).json({error: 'Faylku aad buu u weyn yahay. Fadlan soo geli sawir ka yar xadka la oggol yahay.'});
+      res.status(400).json({error: 'Faylku aad buu u weyn yahay. Fadlan soo geli fayl ka yar xadka la oggol yahay.'});
       return;
     }
     res.status(400).json({error: 'Cilad ayaa ka dhacday soo gelinta faylka.'});
@@ -1745,6 +2710,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PPCMS server running on http://0.0.0.0:${PORT}`);
+    startBackupScheduler();
   });
 }
 

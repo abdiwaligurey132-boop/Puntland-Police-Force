@@ -155,7 +155,7 @@ interface ForcePasswordChangeModalProps {
   lang: Language;
   token: string;
   user: AuthUser;
-  onPasswordChanged: () => void;
+  onPasswordChanged: (updatedUser?: AuthUser) => void;
   onLogout: () => void;
 }
 
@@ -168,6 +168,8 @@ export function ForcePasswordChangePage({
   onLogout,
 }: ForcePasswordChangeModalProps) {
   const t = UI_TEXT[lang];
+  const isSuperAdminSetup = user.role === 'SUPER_ADMIN';
+  const [newUsername, setNewUsername] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -177,6 +179,14 @@ export function ForcePasswordChangePage({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    if (isSuperAdminSetup && !newUsername.trim()) {
+      setError(
+        lang === 'so'
+          ? 'Fadlan geli magac isticmaale oo cusub.'
+          : 'Please enter a new username.'
+      );
+      return;
+    }
     if (newPassword !== confirmPassword) {
       setError(
         lang === 'so'
@@ -188,13 +198,21 @@ export function ForcePasswordChangePage({
 
     setLoading(true);
     try {
-      await apiFetch('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({currentPassword, newPassword}),
-      }, token);
-      onPasswordChanged();
+      const res = await apiFetch<{ok: boolean; user?: AuthUser}>(
+        '/api/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword,
+            newPassword,
+            ...(isSuperAdminSetup ? {newUsername: newUsername.trim()} : {}),
+          }),
+        },
+        token
+      );
+      onPasswordChanged(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Beddelka ereyga sirta wuu fashilmay.');
+      setError(err instanceof Error ? err.message : 'Beddelka xogta gelitaanka wuu fashilmay.');
     } finally {
       setLoading(false);
     }
@@ -211,13 +229,17 @@ export function ForcePasswordChangePage({
             roundedClass="rounded-lg"
           />
           <div>
-            <h1 className="font-display text-lg font-bold">{t.forcePasswordTitle}</h1>
+            <h1 className="font-display text-lg font-bold">
+              {isSuperAdminSetup ? t.forceSuperAdminTitle : t.forcePasswordTitle}
+            </h1>
             <p className="text-xs text-gold-400 mt-0.5">{user.full_name}</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="p-8 space-y-4">
-          <p className="text-sm text-slate-600 leading-relaxed">{t.forcePasswordDesc}</p>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            {isSuperAdminSetup ? t.forceSuperAdminDesc : t.forcePasswordDesc}
+          </p>
 
           {error && (
             <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm">
@@ -226,12 +248,35 @@ export function ForcePasswordChangePage({
             </div>
           )}
 
+          {isSuperAdminSetup && (
+            <div>
+              <label className="block text-sm font-semibold text-navy-900 mb-1">
+                {t.newUsername} *
+              </label>
+              <input
+                type="text"
+                autoComplete="username"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                required
+                placeholder={lang === 'so' ? 'Geli magac isticmaale cusub' : 'Enter new admin username'}
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm"
+              />
+              <p className="text-xs text-slate-500 mt-1">
+                {lang === 'so'
+                  ? '3–40 xaraf (xarfo, tirooyin, ., _, -). Waa inuu ka duwanaadaa kii ku meel gaarka ahaa.'
+                  : '3–40 characters (letters, numbers, ., _, -). Must replace the initial default username.'}
+              </p>
+            </div>
+          )}
+
           <div>
             <label className="block text-sm font-semibold text-navy-900 mb-1">
-              {t.currentPassword}
+              {t.currentPassword} *
             </label>
             <input
               type="password"
+              autoComplete="current-password"
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
               required
@@ -241,10 +286,11 @@ export function ForcePasswordChangePage({
 
           <div>
             <label className="block text-sm font-semibold text-navy-900 mb-1">
-              {t.newPassword}
+              {t.newPassword} *
             </label>
             <input
               type="password"
+              autoComplete="new-password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               required
@@ -259,10 +305,11 @@ export function ForcePasswordChangePage({
 
           <div>
             <label className="block text-sm font-semibold text-navy-900 mb-1">
-              {t.confirmPassword}
+              {t.confirmPassword} *
             </label>
             <input
               type="password"
+              autoComplete="new-password"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               required
@@ -277,7 +324,13 @@ export function ForcePasswordChangePage({
               className="flex-1 py-2.5 px-4 bg-navy-900 hover:bg-navy-800 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
             >
               <KeyRound className="w-4 h-4 text-gold-400" />
-              <span>{loading ? '...' : t.saveNewPassword}</span>
+              <span>
+                {loading
+                  ? '...'
+                  : isSuperAdminSetup
+                    ? t.saveNewCredentials
+                    : t.saveNewPassword}
+              </span>
             </button>
             <button
               type="button"
@@ -292,8 +345,8 @@ export function ForcePasswordChangePage({
             <ShieldCheck className="w-4 h-4 text-navy-700 shrink-0" />
             <span>
               {lang === 'so'
-                ? 'Ereyada sirta waxaa lagu xafidaa hab sir-qarinta (scrypt).'
-                : 'Passwords are encrypted using server-side scrypt hashing.'}
+                ? 'Ereyada sirta waxaa lagu xafidaa hab sir-qarinta (scrypt) waana joogto.'
+                : 'Credentials are permanently hashed with scrypt and stored securely in the database.'}
             </span>
           </div>
         </form>

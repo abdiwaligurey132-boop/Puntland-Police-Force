@@ -1,4 +1,4 @@
-import type {AppModule, Language} from './types.ts';
+import type {ActionPermission, AppModule, Language} from './types.ts';
 
 export const MODULE_LABELS: Record<AppModule, {so: string; en: string}> = {
   dashboard: {so: 'Bogga Xogta Guud', en: 'Dashboard'},
@@ -7,8 +7,41 @@ export const MODULE_LABELS: Record<AppModule, {so: string; en: string}> = {
   evidence: {so: 'Kaydka Caddaymaha', en: 'Evidence Custody'},
   officers: {so: 'Saraakiisha Booliska', en: 'Police Officers'},
   stations: {so: 'Saldhigyada Booliska', en: 'Police Stations'},
+  communications: {so: 'Xiriirka Saldhigyada', en: 'Inter-Station Comms'},
   reports: {so: 'Warbixinnada Rasmiga ah', en: 'Official Reports'},
+  audit_logs: {so: 'Diiwaanka Dhaqdhaqaaqa', en: 'Activity Logs'},
 };
+
+export const ACTION_LABELS: Record<ActionPermission, {so: string; en: string}> = {
+  view: {so: 'Aragti (View)', en: 'View'},
+  create: {so: 'Abuuris (Create)', en: 'Create'},
+  edit: {so: 'Wax-ka-beddel (Edit)', en: 'Edit'},
+  delete: {so: 'Tirtirid (Delete)', en: 'Delete'},
+  approve: {so: 'Ansixin (Approve)', en: 'Approve Sharing'},
+  export_pdf: {so: 'Soo Saarid PDF/Excel', en: 'Export PDF/Excel'},
+  download: {so: 'Soo Dejin Faylal', en: 'Download Docs'},
+  manage: {so: 'Maamul Gobol/Guud', en: 'Global/Cross-Station'},
+};
+
+export const ROLE_TITLE_OPTIONS = [
+  'Regional Commander',
+  'District Commander',
+  'Police Officer',
+  'Records Officer',
+  'Case Officer',
+];
+
+export const PUNTLAND_REGIONS = [
+  'Nugaal',
+  'Bari',
+  'Mudug',
+  'Karkaar',
+  'Sanaag',
+  'Sool',
+  'Cayn',
+  'Gardafuu',
+  'Haylaan',
+];
 
 export const UI_TEXT: Record<
   Language,
@@ -33,13 +66,19 @@ export const UI_TEXT: Record<
     signingIn: string;
     forcePasswordTitle: string;
     forcePasswordDesc: string;
+    forceSuperAdminTitle: string;
+    forceSuperAdminDesc: string;
+    newUsername: string;
     currentPassword: string;
     newPassword: string;
     confirmPassword: string;
     saveNewPassword: string;
+    saveNewCredentials: string;
     logout: string;
     adminSettings: string;
     myProfile: string;
+    globalSearch: string;
+    notificationsCenter: string;
     superAdminRole: string;
     ordinaryUserRole: string;
     searchPlaceholder: string;
@@ -49,9 +88,14 @@ export const UI_TEXT: Record<
     edit: string;
     delete: string;
     exportPdf: string;
+    exportExcel: string;
     printDoc: string;
     noData: string;
     unauthorizedNotice: string;
+    viewProfile: string;
+    uploadPhoto: string;
+    replacePhoto: string;
+    viewLargePhoto: string;
   }
 > = {
   so: {
@@ -80,13 +124,20 @@ export const UI_TEXT: Record<
     forcePasswordTitle: 'Beddel Ereyga Sirta ah ee Ku Meel Gaarka ah',
     forcePasswordDesc:
       'Amniga nidaamka awgiis, waa inaad dejisaa erey sir ah oo cusub ka hor intaadan furin xogta rasmiga ah.',
+    forceSuperAdminTitle: 'Deji Magaca & Ereyga Sirta Cusub ee Maamulaha',
+    forceSuperAdminDesc:
+      'Maadaama ay tahay markii ugu horreysay ee aad gasho, fadlan samee magac isticmaale oo cusub iyo erey sir ah oo joogto ah.',
+    newUsername: 'Magaca Isticmaalaha Cusub',
     currentPassword: 'Ereyga Sirta ah ee Hadda',
     newPassword: 'Ereyga Sirta ah ee Cusub',
     confirmPassword: 'Xaqiiji Ereyga Sirta ah ee Cusub',
     saveNewPassword: 'Kaydi Ereyga Cusub',
+    saveNewCredentials: 'Kaydi & Gal Nidaamka',
     logout: 'Ka Bax',
     adminSettings: 'Dejinta Maamulaha Sare',
     myProfile: 'Xogtayda & Sirta',
+    globalSearch: 'Raadinta Guud',
+    notificationsCenter: 'Ogeysiisyada',
     superAdminRole: 'Maamulaha Sare (Super Admin)',
     ordinaryUserRole: 'Sarkaal / Isticmaale',
     searchPlaceholder: 'Raadi magac, lambar, ama saldhig...',
@@ -96,9 +147,14 @@ export const UI_TEXT: Record<
     edit: 'Wax Ka Beddel',
     delete: 'Tirtir',
     exportPdf: 'Soo Deji PDF',
+    exportExcel: 'Soo Deji Excel',
     printDoc: 'Daabac',
     noData: 'Weli wax xog ah laguma darin qaybtan.',
     unauthorizedNotice: 'Ma lihid oggolaansho aad ku gasho qaybtan.',
+    viewProfile: 'Eeg Xogta',
+    uploadPhoto: 'Soo Geli Sawir',
+    replacePhoto: 'Beddel Sawirka',
+    viewLargePhoto: 'U Eeg Sawirka Si Weyn',
   },
   en: {
     enterSystem: 'Gal Nidaamka',
@@ -126,13 +182,20 @@ export const UI_TEXT: Record<
     forcePasswordTitle: 'Change Temporary Password',
     forcePasswordDesc:
       'For system security, you must set a new permanent password before accessing operational modules.',
+    forceSuperAdminTitle: 'Create New Admin Username & Password',
+    forceSuperAdminDesc:
+      'Because this is your first login, you must create a new permanent username and password.',
+    newUsername: 'New Username',
     currentPassword: 'Current Password',
     newPassword: 'New Password',
     confirmPassword: 'Confirm New Password',
     saveNewPassword: 'Save New Password',
+    saveNewCredentials: 'Save & Go to Dashboard',
     logout: 'Sign Out',
     adminSettings: 'Super Admin Settings',
     myProfile: 'My Profile & Password',
+    globalSearch: 'Global Search',
+    notificationsCenter: 'Notifications',
     superAdminRole: 'Super Admin',
     ordinaryUserRole: 'Authorized User',
     searchPlaceholder: 'Search by name, code, or station...',
@@ -142,8 +205,13 @@ export const UI_TEXT: Record<
     edit: 'Edit',
     delete: 'Delete',
     exportPdf: 'Export PDF',
+    exportExcel: 'Export Excel',
     printDoc: 'Print',
     noData: 'No records found in this module.',
     unauthorizedNotice: 'You do not have permission to access this module.',
+    viewProfile: 'View Profile',
+    uploadPhoto: 'Upload Photograph',
+    replacePhoto: 'Replace Photograph',
+    viewLargePhoto: 'View Larger Photo',
   },
 };

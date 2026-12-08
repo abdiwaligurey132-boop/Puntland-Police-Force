@@ -1,12 +1,16 @@
 import {useCallback, useEffect, useState} from 'react';
 import {
+  Activity,
+  Bell,
   Building2,
   FileText,
   FolderOpen,
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquareShare,
   PackageCheck,
+  Search,
   Settings,
   ShieldAlert,
   UserCircle2,
@@ -23,20 +27,26 @@ import {
 import {MODULE_LABELS, UI_TEXT} from './i18n.ts';
 import {DynamicLogo} from './components/DynamicLogo.tsx';
 import {LandingPage} from './components/LandingPage.tsx';
-import {ForcePasswordChangePage, LoginPage} from './components/LoginPage.tsx';
+import {LoginPage} from './components/LoginPage.tsx';
 import {
   CasesView,
   CriminalsView,
-  DashboardView,
   EvidenceView,
   OfficersView,
   ProfileView,
   ReportsView,
   StationsView,
 } from './components/OperationalModules.tsx';
+import {DashboardAnalyticsView} from './components/DashboardAnalyticsView.tsx';
+import {InterStationCommView} from './components/InterStationCommView.tsx';
+import {
+  AuditLogsView,
+  GlobalSearchView,
+  NotificationCenterView,
+} from './components/NotificationsAndSearch.tsx';
 import {AdminSettingsPanel} from './components/AdminSettingsPanel.tsx';
 
-type ViewMode = AppModule | 'admin_settings' | 'profile';
+type ViewMode = AppModule | 'search' | 'notifications' | 'admin_settings' | 'profile';
 
 const DEFAULT_BRANDING: PublicBranding = {
   systemName: 'Puntland Police Criminal Management System',
@@ -46,6 +56,8 @@ const DEFAULT_BRANDING: PublicBranding = {
   contactEmail: 'info@police.pl.so',
   contactAddress: 'Taliska Guud ee Booliska, Garoowe, Puntland',
   defaultLanguage: 'so',
+  primaryColor: '#0b1f3a',
+  accentColor: '#c59b27',
   activeLogo: null,
   mainImage: null,
   slideshowEnabled: true,
@@ -64,6 +76,7 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeView, setActiveView] = useState<ViewMode>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
 
   const loadBranding = useCallback(async () => {
     try {
@@ -81,6 +94,34 @@ export default function App() {
   useEffect(() => {
     loadBranding();
   }, [loadBranding]);
+
+  // Apply dynamic primary & accent colors configured by Super Admin
+  useEffect(() => {
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--color-navy-900', branding.primaryColor || '#0b1f3a');
+    rootStyle.setProperty('--color-gold-500', branding.accentColor || '#c59b27');
+  }, [branding.primaryColor, branding.accentColor]);
+
+  // Poll unread notifications when signed in
+  const refreshUnreadCount = useCallback(async () => {
+    if (!token) {
+      setUnreadNotifications(0);
+      return;
+    }
+    try {
+      const res = await apiFetch<{unreadCount: number}>('/api/notifications?limit=20', {}, token);
+      setUnreadNotifications(res.unreadCount || 0);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    refreshUnreadCount();
+    const timer = setInterval(refreshUnreadCount, 30000);
+    return () => clearInterval(timer);
+  }, [token, activeView, refreshUnreadCount]);
 
   function handleSelectLang(nextLang: Language) {
     setLangOverridden(true);
@@ -104,11 +145,12 @@ export default function App() {
     }
     setToken(null);
     setUser(null);
+    setUnreadNotifications(0);
     setActiveView('dashboard');
     setRoute('landing');
   }
 
-  // Public Landing Page
+  // Public Landing Page & Login Route
   if (route === 'landing' || !token || !user) {
     if (route === 'login' && (!token || !user)) {
       return (
@@ -131,22 +173,6 @@ export default function App() {
     );
   }
 
-  // Mandatory Password Change Immediately After First Login / Admin Password Reset
-  if (user.must_change_password) {
-    return (
-      <ForcePasswordChangePage
-        branding={branding}
-        lang={lang}
-        token={token}
-        user={user}
-        onPasswordChanged={() =>
-          setUser((prev) => (prev ? {...prev, must_change_password: false} : prev))
-        }
-        onLogout={handleLogout}
-      />
-    );
-  }
-
   const t = UI_TEXT[lang];
   const isSuperAdmin = user.role === 'SUPER_ADMIN';
 
@@ -157,17 +183,32 @@ export default function App() {
     evidence: PackageCheck,
     officers: Users,
     stations: Building2,
+    communications: MessageSquareShare,
     reports: FileText,
+    audit_logs: Activity,
   };
 
-  const navItems: Array<{id: ViewMode; label: string; icon: typeof LayoutDashboard}> = [];
+  const navItems: Array<{id: ViewMode; label: string; icon: typeof LayoutDashboard; badge?: number}> = [];
   for (const mod of user.permissions) {
-    navItems.push({
-      id: mod,
-      label: MODULE_LABELS[mod][lang],
-      icon: moduleIcons[mod],
-    });
+    if (moduleIcons[mod]) {
+      navItems.push({
+        id: mod,
+        label: MODULE_LABELS[mod][lang],
+        icon: moduleIcons[mod],
+      });
+    }
   }
+  navItems.push({
+    id: 'search',
+    label: t.globalSearch,
+    icon: Search,
+  });
+  navItems.push({
+    id: 'notifications',
+    label: t.notificationsCenter,
+    icon: Bell,
+    badge: unreadNotifications > 0 ? unreadNotifications : undefined,
+  });
   if (isSuperAdmin) {
     navItems.push({
       id: 'admin_settings',
@@ -186,7 +227,11 @@ export default function App() {
       ? t.adminSettings
       : activeView === 'profile'
         ? t.myProfile
-        : MODULE_LABELS[activeView][lang];
+        : activeView === 'search'
+          ? t.globalSearch
+          : activeView === 'notifications'
+            ? t.notificationsCenter
+            : MODULE_LABELS[activeView]?.[lang] || activeView;
 
   return (
     <div className="min-h-screen bg-slate-100 flex">
@@ -234,14 +279,21 @@ export default function App() {
                   setActiveView(item.id);
                   setMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors text-left cursor-pointer ${
+                className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors text-left cursor-pointer ${
                   active
                     ? 'bg-navy-800 text-gold-400 border border-gold-500/30'
                     : 'text-slate-300 hover:bg-navy-900 hover:text-white'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-gold-500 text-navy-950 rounded tabular-nums shrink-0">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -251,8 +303,11 @@ export default function App() {
           <div className="text-xs">
             <p className="font-semibold text-white truncate">{user.full_name}</p>
             <p className="text-slate-400 truncate mt-0.5">
-              {isSuperAdmin ? t.superAdminRole : t.ordinaryUserRole}
+              {isSuperAdmin ? t.superAdminRole : user.role_title || t.ordinaryUserRole}
             </p>
+            {user.station && (
+              <p className="text-[11px] text-gold-400/90 truncate mt-0.5">{user.station}</p>
+            )}
           </div>
           <button
             type="button"
@@ -285,7 +340,39 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveView('search')}
+              title={t.globalSearch}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                activeView === 'search'
+                  ? 'border-navy-900 bg-navy-900 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">{t.globalSearch}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('notifications')}
+              title={t.notificationsCenter}
+              className={`relative inline-flex items-center justify-center p-2 rounded-lg border cursor-pointer ${
+                activeView === 'notifications'
+                  ? 'border-navy-900 bg-navy-900 text-white'
+                  : 'border-slate-200 bg-white text-navy-900 hover:bg-slate-50'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotifications > 0 && (
+                <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-mono font-bold bg-gold-500 text-navy-950 rounded tabular-nums">
+                  {unreadNotifications}
+                </span>
+              )}
+            </button>
+
             <div className="inline-flex items-center bg-slate-100 rounded-lg p-0.5 border border-slate-200">
               <button
                 type="button"
@@ -312,7 +399,13 @@ export default function App() {
         {/* Active Module Viewport */}
         <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">
           {activeView === 'dashboard' && (
-            <DashboardView token={token} user={user} lang={lang} branding={branding} />
+            <DashboardAnalyticsView
+              token={token}
+              user={user}
+              lang={lang}
+              branding={branding}
+              onNavigate={(mod) => setActiveView(mod)}
+            />
           )}
           {activeView === 'criminals' && (
             <CriminalsView token={token} user={user} lang={lang} branding={branding} />
@@ -329,8 +422,31 @@ export default function App() {
           {activeView === 'stations' && (
             <StationsView token={token} user={user} lang={lang} branding={branding} />
           )}
+          {activeView === 'communications' && (
+            <InterStationCommView token={token} user={user} lang={lang} branding={branding} />
+          )}
           {activeView === 'reports' && (
             <ReportsView token={token} user={user} lang={lang} branding={branding} />
+          )}
+          {activeView === 'audit_logs' && (
+            <AuditLogsView token={token} user={user} lang={lang} branding={branding} />
+          )}
+          {activeView === 'search' && (
+            <GlobalSearchView
+              token={token}
+              user={user}
+              lang={lang}
+              onNavigateModule={(mod) => setActiveView(mod)}
+            />
+          )}
+          {activeView === 'notifications' && (
+            <NotificationCenterView
+              token={token}
+              user={user}
+              lang={lang}
+              onNavigateModule={(mod) => setActiveView(mod)}
+              onUnreadChange={(cnt) => setUnreadNotifications(cnt)}
+            />
           )}
           {activeView === 'profile' && (
             <ProfileView token={token} user={user} lang={lang} branding={branding} />
@@ -340,6 +456,8 @@ export default function App() {
               token={token}
               lang={lang}
               branding={branding}
+              currentUser={user}
+              onUserUpdated={(updated) => setUser(updated)}
               onBrandingUpdated={loadBranding}
             />
           )}

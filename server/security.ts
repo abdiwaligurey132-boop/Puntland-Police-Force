@@ -1,17 +1,30 @@
 import crypto from 'node:crypto';
 import type {NextFunction, Request, Response} from 'express';
-import {db, getSettingsMap, type AppModule, type UserRecord, type UserRole} from './db.ts';
+import {
+  ALL_USER_MODULES,
+  db,
+  getSettingsMap,
+  parseActionPermissions,
+  type ActionPermission,
+  type ActionPermissionsMap,
+  type AppModule,
+  type UserRecord,
+  type UserRole,
+} from './db.ts';
 
 export interface AuthenticatedUser {
   id: string;
   username: string;
   full_name: string;
   role: UserRole;
+  role_title: string;
+  status: string;
   station: string;
   department: string;
   badge_number: string;
   must_change_password: boolean;
   permissions: AppModule[];
+  action_permissions: ActionPermissionsMap;
   can_delete_records: boolean;
   session_id: string;
 }
@@ -40,12 +53,13 @@ export function recordAuditLog(params: {
   action: string;
   module: string;
   targetId?: string | null;
+  station?: string | null;
   details: string;
   ipAddress?: string;
 }): void {
   db.prepare(
-    `INSERT INTO audit_logs (id, user_id, username, user_role, action, module, target_id, details, ip_address, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO audit_logs (id, user_id, username, user_role, action, module, target_id, station, details, ip_address, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     crypto.randomUUID(),
     params.userId ?? null,
@@ -54,10 +68,42 @@ export function recordAuditLog(params: {
     params.action,
     params.module,
     params.targetId ?? null,
+    params.station ?? '',
     params.details,
     params.ipAddress ?? '127.0.0.1',
     new Date().toISOString()
   );
+}
+
+export function createNotification(params: {
+  targetRole?: 'ALL' | 'SUPER_ADMIN' | 'USER';
+  targetStation?: string;
+  targetUserId?: string;
+  type: string;
+  title: string;
+  message: string;
+  relatedId?: string;
+  relatedModule?: string;
+  createdBy?: string;
+}): string {
+  const id = `ntf-${crypto.randomUUID().slice(0, 10)}`;
+  db.prepare(
+    `INSERT INTO notifications (id, target_role, target_station, target_user_id, type, title, message, related_id, related_module, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    params.targetRole ?? 'ALL',
+    params.targetStation ?? '',
+    params.targetUserId ?? '',
+    params.type,
+    params.title,
+    params.message,
+    params.relatedId ?? '',
+    params.relatedModule ?? 'dashboard',
+    params.createdBy ?? 'System',
+    new Date().toISOString()
+  );
+  return id;
 }
 
 export function recordLoginAttempt(params: {
@@ -126,8 +172,8 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   }
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id) as UserRecord | undefined;
-  if (!user || user.is_active !== 1) {
-    res.status(403).json({error: 'Akoonkaagu ma shaqaynayo. La xiriir Maamulaha Sare.'});
+  if (!user || user.is_active !== 1 || (user.status && user.status !== 'Active')) {
+    res.status(403).json({error: 'Akoonkaagu ma shaqaynayo ama waa la hakiyay. La xiriir Maamulaha Sare.'});
     return;
   }
 
@@ -135,25 +181,35 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   try {
     const raw = JSON.parse(user.permissions);
     if (Array.isArray(raw)) {
-      parsedPermissions = raw;
+      parsedPermissions = raw.filter((m): m is AppModule =>
+        typeof m === 'string' && (ALL_USER_MODULES as readonly string[]).includes(m)
+      );
     }
   } catch {
     parsedPermissions = [];
   }
+
+  const isSuperAdmin = user.role === 'SUPER_ADMIN';
+  const actionPerms = parseActionPermissions(
+    user.action_permissions,
+    user.can_delete_records === 1,
+    isSuperAdmin
+  );
 
   req.user = {
     id: user.id,
     username: user.username,
     full_name: user.full_name,
     role: user.role,
+    role_title: isSuperAdmin ? 'Super Admin' : user.role_title || 'Police Officer',
+    status: user.status || (user.is_active === 1 ? 'Active' : 'Inactive'),
     station: user.station,
     department: user.department,
     badge_number: user.badge_number,
-    must_change_password: user.must_change_password === 1,
-    permissions: user.role === 'SUPER_ADMIN'
-      ? ['dashboard', 'criminals', 'cases', 'evidence', 'officers', 'stations', 'reports']
-      : parsedPermissions,
-    can_delete_records: user.role === 'SUPER_ADMIN' || user.can_delete_records === 1,
+    must_change_password: false,
+    permissions: isSuperAdmin ? [...ALL_USER_MODULES] : parsedPermissions,
+    action_permissions: actionPerms,
+    can_delete_records: isSuperAdmin || actionPerms.delete,
     session_id: session.id,
   };
 
@@ -165,26 +221,12 @@ export function requirePasswordChanged(req: AuthedRequest, res: Response, next: 
     res.status(401).json({error: 'Oggolaansho la’aan.'});
     return;
   }
-  if (req.user.must_change_password) {
-    res.status(428).json({
-      error: 'Waa inaad beddeshaa ereyga sirta ah ee ku meel gaarka ah ka hor intaadan isticmaalin nidaamka.',
-      mustChangePassword: true,
-    });
-    return;
-  }
   next();
 }
 
 export function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.user) {
     res.status(401).json({error: 'Oggolaansho la’aan.'});
-    return;
-  }
-  if (req.user.must_change_password) {
-    res.status(428).json({
-      error: 'Beddel ereyga sirta ah ee ku meel gaarka ah marka hore.',
-      mustChangePassword: true,
-    });
     return;
   }
   if (req.user.role !== 'SUPER_ADMIN') {
@@ -194,17 +236,13 @@ export function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextF
   next();
 }
 
-export function requireModulePermission(module: AppModule, requireDelete = false) {
+export function requireModulePermission(module: AppModule, actionOrDelete: ActionPermission | boolean = 'view') {
+  const requiredAction: ActionPermission =
+    typeof actionOrDelete === 'boolean' ? (actionOrDelete ? 'delete' : 'view') : actionOrDelete;
+
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
       res.status(401).json({error: 'Oggolaansho la’aan.'});
-      return;
-    }
-    if (req.user.must_change_password) {
-      res.status(428).json({
-        error: 'Beddel ereyga sirta ah ee ku meel gaarka ah marka hore.',
-        mustChangePassword: true,
-      });
       return;
     }
     if (req.user.role === 'SUPER_ADMIN') {
@@ -215,8 +253,10 @@ export function requireModulePermission(module: AppModule, requireDelete = false
       res.status(403).json({error: `Ma lihid oggolaansho aad ku gasho qaybta ${module}.`});
       return;
     }
-    if (requireDelete && !req.user.can_delete_records) {
-      res.status(403).json({error: 'Ma lihid awood aad ku tirtirto diiwaannada rasmiga ah.'});
+    if (!req.user.action_permissions[requiredAction]) {
+      res.status(403).json({
+        error: `Ma lihid awoodda '${requiredAction}' ee qaybta ${module}.`,
+      });
       return;
     }
     next();
@@ -257,6 +297,17 @@ export function detectValidatedImageType(buffer: Buffer): {ext: 'png' | 'jpg' | 
   }
 
   return null;
+}
+
+/**
+ * Validates uploaded supporting documents (PDF or PNG/JPG/WEBP image).
+ */
+export function detectValidatedDocumentType(buffer: Buffer): {ext: 'pdf' | 'png' | 'jpg' | 'webp'; mime: string} | null {
+  if (!buffer || buffer.length < 8) return null;
+  if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return {ext: 'pdf', mime: 'application/pdf'};
+  }
+  return detectValidatedImageType(buffer);
 }
 
 export function validatePasswordAgainstPolicy(password: string): string | null {
